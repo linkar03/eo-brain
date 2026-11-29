@@ -47,6 +47,10 @@ class Session:
         if len(self.history) > _MAX_HISTORY_TURNS:
             self.history = self.history[-_MAX_HISTORY_TURNS:]
 
+    def touch(self):
+        """Mark the session active now, so its idle timeout starts over."""
+        self.last_active = time.time()
+
     def set_context(self, **kwargs):
         """Persist sticky state (last_bbox, last_algorithm, etc.)."""
         self.context.update(kwargs)

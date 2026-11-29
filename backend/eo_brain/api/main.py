@@ -49,6 +49,7 @@ from eo_brain.api.vectors import router as vectors_router
 from eo_brain.api.cog import save_severity_cog, cleanup_job_cogs, save_ndvi_cog, save_water_cog
 from eo_brain.algorithms.vectorize import vectorize_cog, VectorizeConfig
 from eo_brain.db.vector_repo import vector_repo
+from eo_brain.api.mcp import McpEndpoint, McpOriginGuard
 
 # Lazy agent loader to avoid double-import issues with uvicorn --reload.
 # Instead of importing at module level (which runs twice and can leave
@@ -92,6 +93,8 @@ class Settings(BaseModel):
     max_area_km2: float = float(os.getenv("MAX_AREA_KM2", "50000"))
     analysis_timeout_sec: int = int(os.getenv("ANALYSIS_TIMEOUT_SEC", "600"))
     api_base_url: str = os.getenv("API_BASE_URL", "http://localhost:8000")
+    # Where the web app is, for the view_url of the jobs the MCP endpoint returns.
+    web_app_url: str = os.getenv("WEB_APP_URL", "http://localhost:5173")
 
 
 settings = Settings()
@@ -179,6 +182,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"]
 )
+# Added after CORS, so it runs before it: /mcp refuses non-local origins
+# before the "*" policy above can answer (see eo_brain/api/mcp.py).
+app.add_middleware(McpOriginGuard)
 
 app.include_router(tiles_router)
 app.include_router(vectors_router)
@@ -594,6 +600,45 @@ def _schedule_job(job_id: UUID, request: AnalysisRequest, provider_name: str):
     _running_tasks[job_id] = task
 
 
+def _schedule_pending_job(job_id: str) -> None:
+    """
+    Start a job the agent's tools created (a pending row) as POST /analyze
+    starts one. Used by the chat endpoint and the MCP endpoint, whose tool
+    calls create the row and leave the analysis to the API.
+    """
+    try:
+        uid = UUID(str(job_id))
+    except ValueError:
+        logger.error(f"Failed to schedule agent job: invalid job id {job_id!r}")
+        return
+    try:
+        job = job_repo.get(uid)
+        if job and job.status == "pending":
+            provider_name = job.provider or settings.default_provider
+            analysis_req = AnalysisRequest(
+                bbox=job.bbox,
+                start_date=job.start_date,
+                end_date=job.end_date,
+                algorithm=job.algorithm,
+                provider=provider_name,
+                resolution_m=job.params.get("resolution_m", 10),
+                apply_cloud_mask=job.params.get("apply_cloud_mask", True),
+                params={k: v for k, v in job.params.items()
+                        if k not in ("resolution_m", "apply_cloud_mask", "geocoded_name")},
+            )
+            _schedule_job(uid, analysis_req, provider_name)
+            logger.info(f"Scheduled job {uid} for processing")
+        else:
+            logger.warning(f"Job {uid} not found or not pending (status={job.status if job else 'N/A'})")
+    except Exception as e:
+        logger.error(f"Failed to schedule agent job: {e}", exc_info=True)
+        # Mark job failed so a client polling it stops
+        try:
+            job_repo.fail(uid, f"Scheduling error: {e}")
+        except Exception:
+            pass
+
+
 # === API Endpoints ===
 
 @app.get("/")
@@ -751,33 +796,7 @@ async def chat_endpoint(req: ChatRequest):
     logger.info(f"Chat result: job_id={result.get('job_id')}, text_len={len(result.get('text', ''))}")
 
     if result.get("job_id"):
-        try:
-            uid = UUID(result["job_id"])
-            job = job_repo.get(uid)
-            if job and job.status == "pending":
-                provider_name = job.provider or settings.default_provider
-                analysis_req = AnalysisRequest(
-                    bbox=job.bbox,
-                    start_date=job.start_date,
-                    end_date=job.end_date,
-                    algorithm=job.algorithm,
-                    provider=provider_name,
-                    resolution_m=job.params.get("resolution_m", 10),
-                    apply_cloud_mask=job.params.get("apply_cloud_mask", True),
-                    params={k: v for k, v in job.params.items()
-                            if k not in ("resolution_m", "apply_cloud_mask", "geocoded_name")},
-                )
-                _schedule_job(uid, analysis_req, provider_name)
-                logger.info(f"Scheduled job {uid} for processing")
-            else:
-                logger.warning(f"Job {uid} not found or not pending (status={job.status if job else 'N/A'})")
-        except Exception as e:
-            logger.error(f"Failed to schedule agent job: {e}", exc_info=True)
-            # Mark job failed so frontend stops polling
-            try:
-                job_repo.fail(uid, f"Scheduling error: {e}")
-            except Exception:
-                pass
+        _schedule_pending_job(result["job_id"])
 
     return ChatResponse(
         text=result["text"],
@@ -786,6 +805,20 @@ async def chat_endpoint(req: ChatRequest):
         bbox=result.get("bbox"),
         query=result.get("query"),
     )
+
+
+# --- MCP endpoint (eo_brain/mcp/server.py) ---
+
+def _mcp_server():
+    """The five agent tools for an external agent, without the chat's model loop."""
+    from eo_brain.agent.brain import get_default_tools
+    from eo_brain.mcp.server import McpServer
+
+    return McpServer(get_default_tools(), web_app_url=settings.web_app_url, server_version=app.version)
+
+
+mcp_endpoint = McpEndpoint(_mcp_server, schedule=_schedule_pending_job)
+app.add_api_route("/mcp", mcp_endpoint, methods=["GET", "POST", "DELETE"], include_in_schema=False)
 
 
 if __name__ == "__main__":

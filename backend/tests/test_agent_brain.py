@@ -5,6 +5,7 @@ The model is a ScriptedProvider, the geocoder and the job repository are
 in-memory stubs: no network, no database, no API key.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -713,9 +714,29 @@ def test_get_job_status_variants():
     found = h.agent._get_job_status(ctx, str(job.id))
     assert found["status"] == "completed"
     assert found["result"] == {
-        "tile_url": "http://t", "summary": {"a": 1},
+        "tile_url": "http://t",
         "coverage": {"note": "coverage was not recorded for this analysis (it ran before coverage reporting)"},
+        "figures": brain._FIGURES_NOTE,
     }
+
+
+def test_get_job_status_never_relays_the_raster_summary():
+    # result.summary holds raster statistics of the whole grid; for flood and
+    # lisa, pixel counts per class. A connected model read them as the number
+    # of anomalies, so the status result points to query_database instead.
+    h = Harness()
+    job = h.repo.create(algorithm="lisa", provider="p", bbox=[0, 0, 1, 1],
+                        start_date=FIXED_NOW, end_date=FIXED_NOW, params={})
+    job.status = "completed"
+    job.result = {"tile_url": "t", "coverage": {"coverage_pct": 100.0},
+                  "summary": {"band_1": {"max": 3.0, "mean": 0.067, "count_1": 4979, "count_2": 3216, "count_3": 1782}}}
+    from eo_brain.agent.brain import _RequestContext
+
+    found = h.agent._get_job_status(_RequestContext(session_id="s1"), str(job.id))
+    assert "summary" not in found["result"]
+    assert "4979" not in json.dumps(found)
+    assert "query_database" in found["result"]["figures"]
+    assert set(found["result"]) == {"tile_url", "coverage", "figures"}
 
 
 def test_get_job_status_reports_coverage_facts_only():

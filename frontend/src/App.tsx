@@ -2,6 +2,7 @@ import { useState, useCallback } from 'react';
 import Map from './components/Map';
 import Sidebar from './components/Sidebar';
 import { AgentChat } from './components/AgentChat';
+import { JobLink } from './components/JobLink';
 import { useJob } from './hooks/useJob';
 import apiClient from './api/client';
 import type { BBox, ResultLayer, JobStatusResponse } from './types';
@@ -161,6 +162,12 @@ function App() {
         )}
 
         <AgentChat
+          onJobCompleted={handleAgentJobCompleted}
+          onFlyTo={handleAgentFlyTo}
+        />
+
+        {/* ?job=<id>: a job an external agent launched (the view_url of the MCP endpoint) */}
+        <JobLink
           onJobCompleted={handleAgentJobCompleted}
           onFlyTo={handleAgentFlyTo}
         />

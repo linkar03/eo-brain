@@ -25,6 +25,8 @@ follow-up answered by the data agent with its SQL and rows.*
   See [The deterministic boundary](#the-deterministic-boundary).
 - **Evals, offline and live.** The same cases replay in CI without a model and run live against
   one. The harness tells a failed case from a case that never reached the model.
+- **The same tools for other agents.** Claude Code or Codex can drive the system through an MCP
+  endpoint on the API, with the same guards. See [MCP endpoint](#mcp-endpoint).
 
 ## Results at a glance
 
@@ -56,6 +58,7 @@ To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
 - [The data agent and its isolation model](#the-data-agent-and-its-isolation-model)
 - [Quickstart (docker compose)](#quickstart-docker-compose)
 - [Configuration](#configuration)
+- [MCP endpoint](#mcp-endpoint)
 - [Third-party services and data](#third-party-services-and-data)
 - [Tests](#tests)
 - [Evals](#evals)
@@ -121,6 +124,10 @@ The orchestrator is a manual function-calling loop. The model sees five tools:
 5. `query_database`
 
 Code executes every call and returns a structured result. Each request is capped at 5 tool rounds.
+
+The same five tools are served at `/mcp` to agents that bring their own model, such as Claude Code
+or Codex. There the client's model takes the place of this loop, and code on this side still
+executes every call (see [MCP endpoint](#mcp-endpoint)).
 
 The model sits behind a small provider interface (`eo_brain/agent/llm.py`) with two implementations:
 
@@ -530,6 +537,7 @@ docker compose up --build
 
 - Frontend: <http://localhost:5173>
 - API: <http://localhost:8001>, with OpenAPI docs at `/docs`
+- MCP endpoint for Claude Code or Codex: `http://localhost:8001/mcp` (see [MCP endpoint](#mcp-endpoint))
 - PostGIS: `localhost:5433`
 
 All three ports are published on `127.0.0.1` only: the API has no authentication and the database superuser is `postgres`/`postgres`.
@@ -561,6 +569,7 @@ Without `GEMINI_API_KEY` the chat answers that the agent is not configured. The 
 | `ANALYSIS_TIMEOUT_SEC` | api | Time limit of one analysis (default 600). |
 | `API_BASE_URL` | api | Public URL of the API, used in the tile and vector-tile URLs it returns (default `http://localhost:8000`; compose sets `http://localhost:8001`). |
 | `OUTPUT_DIR` | api | Where the COGs are written (default `./output`). |
+| `WEB_APP_URL` | api | Base of the `view_url` that the MCP tools return (default `http://localhost:5173`, where compose publishes the frontend; compose does not set it). |
 | `VITE_API_URL` | frontend | URL the browser uses to call the API (`src/api/config.ts`; default `http://localhost:8001`, the port compose publishes). Read when the Vite dev server starts or at build time. |
 | `TEST_DATABASE_URL` | tests, evals | Superuser URL to a **throwaway** PostGIS server. It enables the DB tests and the SQL eval. |
 
@@ -570,6 +579,110 @@ The default model ids were checked against Google's model and deprecation pages 
 - <https://aistudio.google.com/docs/deprecations>
 
 Override them through the environment rather than editing code.
+
+## MCP endpoint
+
+The API serves the five orchestrator tools over the [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) at `/mcp`, on the Streamable HTTP transport. An agent with its own model, such as Claude Code or Codex, can launch analyses, follow them and ask about stored results. The client's model chooses the tool and its arguments. Everything after that runs on this side, through the code the chat runs.
+
+To connect a client, start the stack ([Quickstart](#quickstart-docker-compose)). Then:
+
+```bash
+# Claude Code: HTTP transport; scope local by default, -s user for every project
+claude mcp add --transport http eo-brain http://localhost:8001/mcp
+# Codex CLI: --url is its form for a streamable HTTP server
+codex mcp add eo-brain --url http://localhost:8001/mcp
+```
+
+Both commands were checked against `claude mcp add --help` (Claude Code 2.1.332) and `codex mcp add --help` (Codex CLI 0.167.0). Both clients were connected on 2026-11-29 and ran the same request end to end: the recorded sessions, demo prompts, the calls to expect and how to remove the server are in [docs/mcp-demo.md](docs/mcp-demo.md).
+
+### What is exposed
+
+- **Tools:** `launch_analysis`, `get_job_status`, `list_capabilities`, `rerun_with_different_algorithm` and `query_database`, and nothing else. Their names, descriptions and input schemas are those of `TOOL_SPECS` (`eo_brain/agent/brain.py`), in the same order. A test fails if `tools/list` drifts from them.
+- **The guards stay on the server.** A call runs through `ToolExecutor.call_tool`, the dispatch the chat's loop uses (`Agent` extends `ToolExecutor`). That covers the validators, the geocoder and its place question, the session context and the data agent behind the SQL gate and the read-only role (see [The deterministic boundary](#the-deterministic-boundary)).
+- **Rejections are tool results.** A validator rejection, a failed tool or an unknown or missing argument comes back with `isError: true`. The text is the result the chat model would get, so the client's model can relay it or correct its call. An unknown tool or arguments that are not an object are a JSON-RPC error (`-32602`). A job that failed is a successful `get_job_status` result.
+- **`query_database` takes the question in words** and runs the internal data agent: the client never sends SQL. It needs `GEMINI_API_KEY` and `AGENT_DATABASE_URL`. Without them the result says the data agent is not configured. The other four tools call no model and need neither.
+- **`get_job_status` carries no figures.** It returns the status, the progress message, the coverage facts and the tile URL, and a note that counts, areas and index values come from `query_database`. It does not pass on the job's raster summary (`result.summary`): those are statistics of the whole result grid, and for `flood` and `lisa` pixel counts per class, which read as figures they are not. This holds for the chat as well, since the tool is the same.
+- **A job starts like a chat job.** After a launch or a rerun, the endpoint schedules the job with the helper `POST /api/chat` uses (`_schedule_pending_job` in `eo_brain/api/main.py`).
+- **`view_url`.** Every result that names a job and is not an error adds `view_url`, `http://localhost:5173/?job=<id>` by default (`WEB_APP_URL`). The web app opens such a link (`frontend/src/components/JobLink.tsx`): it waits while the job is pending or running, polling as the chat does. Then it adds the layer as for a chat result and flies to it. An invalid ID, an unknown job or a failed job gets a message instead.
+- **The server's `instructions`** tell the client's agent four things:
+  - to call `get_job_status` until the job completes or fails;
+  - to give the user `view_url`;
+  - to pass the question to `query_database` in words;
+  - seven rules of the orchestrator prompt: errors and needs-user limits relayed, the period stated as dates, numbers only from results, explanations only from results (coverage included), thresholds stated, zone counts kept apart from class areas, `flood` as the water seen in the period.
+
+  The rules are copied from `SYSTEM_PROMPT` when the server starts, found by their opening words, so a test fails if one of them is renamed or removed. The text stays under 4,096 characters. As in the chat, nothing checks that the model follows them.
+
+Not exposed:
+
+- the chat (`/api/chat`) and its model loop, `/analyze`, the raster and vector tiles;
+- every MCP feature other than tools: resources, prompts, completions, logging, sampling, elicitation, roots, tasks, `listChanged`, and any message the server sends unasked.
+
+### Protocol revisions
+
+| Revision | How a client gets it |
+|---|---|
+| `2026-07-28` (current) | Stateless. Every request carries the version in `params._meta["io.modelcontextprotocol/protocolVersion"]` and in the `MCP-Protocol-Version` header, plus the client capabilities in `_meta`. `server/discover` lists the five revisions accepted. |
+| `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` | `initialize`, then `notifications/initialized`. The server echoes the requested revision when it is one of these four. Otherwise it answers `2025-11-25`, and the client decides whether to go on. |
+
+The revisions were read on the specification site on 2026-11-29: [versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning), [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), [changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog), and the lifecycle and transport pages of each earlier revision.
+
+- **2026-07-28 requests are checked.** An unsupported version gets HTTP 400 with `-32022`, and `data` lists the supported and the requested version. A header that disagrees with the body gets `-32020`: `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` on `tools/call`, which may use the `=?base64?…?=` form. Missing client capabilities get `-32602`. `server/discover` and `tools/list` carry `ttlMs` (5 minutes) and `cacheScope`, and every result carries `resultType` and the server's identity in `_meta`. `ping`, which this revision removed, gets 404 with `-32601`.
+- **Earlier revisions:** after `initialize`, every request must carry `Mcp-Session-Id`. A method this server does not have gets `-32601` with HTTP 200. Tool annotations appear from 2025-03-26 on, and `structuredContent` from 2025-06-18 on. JSON-RPC batches are accepted only in a 2025-03-26 session, the one revision that defines them. `ping` works, before `initialize` too.
+- **Requests with no revision.** A request other than `initialize` that carries neither a session nor `_meta` gets 400 with `-32602`, and the message says how to send one. The exception is `ping`, which is answered.
+- **Both eras:**
+  - a notification gets 202 with no body, or 404 in an unknown session;
+  - a JSON-RPC response from the client gets 202 in a session and 400 outside one, because this server sends no requests;
+  - a body that is not JSON gets `-32700`, and a malformed message `-32600`;
+  - other content types get 415, an `Accept` header that excludes JSON 406, a body over 1 MiB 413;
+  - `GET` gets 405, because this server opens no stream of its own, and so does `DELETE` without a session;
+  - `subscriptions/listen` is acknowledged with no notification types and closed at once, because nothing it could report changes while the server runs.
+- **2024-11-05 is served on Streamable HTTP.** That revision's own transport (HTTP+SSE, with a separate event endpoint) is not implemented, so a client that speaks only that transport cannot connect.
+
+### Conversations
+
+One conversation is one orchestrator session with the same ID. It holds the latest analysis (for `rerun_with_different_algorithm` and `get_job_status` without `job_id`) and a place question waiting for the user's answer.
+
+- **Earlier revisions: the session is the conversation.** `initialize` opens it and returns its ID in `Mcp-Session-Id`. `DELETE /mcp` with that header ends it (204). An unknown or expired ID gets 404 with `-32001` "Session not found". The 404 is what the specification prescribes, and it tells the client to `initialize` again. The code `-32001` is not in the specification; the reference SDK server sends it.
+- **2026-07-28 has no sessions.** The four tools that use state take one more argument there, `conversation_id`, which appears only in that revision's `tools/list`. Their results return it. A call without it starts a new conversation, and an unknown or expired one gets an `isError` result that says to omit it and repeat the request. This follows the specification's guidance for state across calls: a handle minted by the server (a random UUID), passed as an ordinary tool argument, with its lifetime stated in the argument's description. `list_capabilities` uses no state and takes no handle.
+- **Expiry:** a conversation ends after 30 minutes without calls, the chat's session lifetime. At most 256 are open at once, and the least recently used is dropped first; dropping one deletes its orchestrator session. They live in process memory, so an API restart ends them all, and in compose the API restarts on every code change.
+
+### Limits
+
+The chat caps one request (5 tool rounds, 2 place lookups), but an external agent can send any number of requests. The tools specification asks servers to rate-limit tool calls. So, for the whole server:
+
+- at most 10 job-creating calls (`launch_analysis` and `rerun_with_different_algorithm` together) in any 10 minutes, because every analysis loads satellite data;
+- at most 30 `query_database` calls in any 10 minutes, because every question runs the data agent's model.
+
+A call over the limit gets an `isError` result with `retry_after_sec`.
+
+### Written by hand, on purpose
+
+The protocol is about 840 lines of standard-library Python (`eo_brain/mcp/`), plus a FastAPI adapter (`eo_brain/api/mcp.py`). It uses no `mcp` package or other MCP library, so it adds no dependency to the image. It can be read in one sitting, and it is tested offline without an HTTP framework. The cost is that it implements only what five tools over HTTP need, and a new revision of the protocol has to be added by hand.
+
+Not implemented:
+
+- the stdio transport, and the HTTP+SSE transport of 2024-11-05;
+- any message from the server that was not asked for: no `GET` stream, no notifications, no requests to the client (sampling, elicitation, roots), no `input_required` results;
+- progress notifications, cancellation, stream resumability (`Last-Event-ID`), and SSE replies to `tools/call` (every reply is one JSON body);
+- resources, prompts, completions, logging, the tasks extension, `extensions`, pagination (five tools fit one page), `x-mcp-header`;
+- authorization of any kind (see below).
+
+### Security: loopback only
+
+**The endpoint has no authentication.** Anyone who can reach the port can start analyses, each of which downloads satellite data. They can also ask the data agent questions, which spends the Gemini key. So it is meant for clients on this machine only:
+
+- Compose publishes the API on `127.0.0.1` only.
+- Do not publish port 8001 on another interface, put it behind a tunnel or a reverse proxy, or run `python -m eo_brain.api.main` (it binds `0.0.0.0`) on a machine that others can reach.
+
+**DNS rebinding.** A web page in a browser on this machine could try to reach the endpoint through a host name that resolves to 127.0.0.1. `McpOriginGuard` (`eo_brain/api/mcp.py`) runs before the CORS middleware on `/mcp` and `/mcp/`. It refuses with 403 and no CORS headers, preflights included:
+
+- an `Origin` that is not `http` or `https` on `localhost`, `127.0.0.1` or `[::1]` (any port). The `null` origin is refused too.
+- a `Host` that is not one of those names. A rebound name keeps its own `Host`.
+- two `Origin` or two `Host` headers.
+
+A request with no `Origin` is served, which is how the CLI clients connect. The API's `allow_origins=["*"]` is unchanged for every other path. On `/mcp`, a preflight from a foreign origin never gets an answer that would let the page through.
+
+A client that connects by a non-loopback name (a LAN address, `host.docker.internal`) is refused by the `Host` check. That is intended.
 
 ## Third-party services and data
 
@@ -666,12 +779,24 @@ These need no network, no database and no LLM. They cover:
 - the kind of every validator rejection;
 - the SQL gate: over 200 accept and reject cases, including CTE-scope, quoting and lexer tricks, and the threshold queries over `agent.index_value_distribution` (still rejected: the table behind it, an unqualified name, casts to text, a missing `LIMIT`);
 - the data-agent loop, the prompt rules on thresholds (both agents), those on zone counts, class areas and flood water (both agents), and those that keep a zone count and a class area apart (both agents, the two prompts using the same column names, and the comment texts of `agent_views.sql`, read from the file);
-- the eval scorers, including how provider failures, the daily-quota stop and exit codes are handled.
+- the eval scorers, including how provider failures, the daily-quota stop and exit codes are handled;
+- the MCP protocol (`tests/test_mcp_server.py`), driven directly with no HTTP framework, on the eval stubs (in-memory jobs, the recorded geocoder, a fixed clock) and the scripted data-agent executor:
+  - the handshake for every earlier revision and for an unknown one;
+  - `server/discover` and the 2026-07-28 checks: unsupported version, each header mismatch, the base64 form of `Mcp-Name`, missing client capabilities, the removed `ping`;
+  - `tools/list` against `TOOL_SPECS` in both eras, with `TOOL_SPECS` left unchanged;
+  - launches with their `view_url` and the jobs to schedule; validator rejections, unknown and missing arguments as `isError`; an unknown tool;
+  - the place question answered in a later call, the rerun and the status through the conversation in both eras, an unknown `conversation_id`, a failed job;
+  - `query_database` not configured, answered through the data agent and the gate, and refused;
+  - the rate limits; parse errors, invalid requests and params, client responses, batches, content types, `Accept`, body size, `GET`, `DELETE`, `subscriptions/listen`;
+  - sessions: expiry, the cap, the protocol-version header in a session;
+  - the `Origin` and `Host` rules;
+  - the instructions: their length, and every rule found in the prompt.
 
 ```bash
 python -m pytest -q tests/test_agent_*.py tests/test_evals.py \
     tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py \
-    tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py
+    tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py \
+    tests/test_mcp_server.py
 ```
 
 One test in `tests/test_scenes.py` and one in `tests/test_distribution.py` need pyproj (in `requirements.txt`) and are skipped without it; the original suite below runs them.
@@ -715,12 +840,19 @@ The original tests, plus the tile-server tests, need the full `requirements.txt`
   - transparent nodata and exact class colours;
 - scene selection and coverage again (`tests/test_scenes.py`), now with the pyproj test of the requested-box mask, and the index value intervals again (`tests/test_distribution.py`) with the CRS check;
 - the analysis worker (`tests/test_pipeline_distribution.py`): `_run_analysis_sync` end to end for all five algorithms on a synthetic Sentinel-2 cube, with the catalogue, the scene choice, the load, the vectoriser and the job table stubbed. Every algorithm completes; for `ndvi`, `ndwi` and `mndwi` the stored intervals are exactly those of the result layer inside the box and add up to `covered_px`; `flood` and `lisa` store none; a distribution that cannot be computed leaves the job completed;
-- the class areas and zones through the same worker (`tests/test_pipeline_severity_areas.py`), with the real vectoriser and only its database write stubbed: the stored classes equal a direct count on the result layers and add up to `covered_px`; the zones equal an independent labelling (`scipy.ndimage.label`) per class inside the box, the smaller patches are the ones counted as left out, and per class zones plus small patches equal the class area; every LISA zone has an HL or LH quadrant (this fails if `api/main.py` stops passing the quadrant layer), flood zones have none; and a class count or a vectorisation that fails leaves the job completed.
+- the class areas and zones through the same worker (`tests/test_pipeline_severity_areas.py`), with the real vectoriser and only its database write stubbed: the stored classes equal a direct count on the result layers and add up to `covered_px`; the zones equal an independent labelling (`scipy.ndimage.label`) per class inside the box, the smaller patches are the ones counted as left out, and per class zones plus small patches equal the class area; every LISA zone has an HL or LH quadrant (this fails if `api/main.py` stops passing the quadrant layer), flood zones have none; and a class count or a vectorisation that fails leaves the job completed;
+- the MCP endpoint on the real app (`tests/test_mcp_http.py`), with the job store and the scheduler stubbed:
+  - a foreign `Origin` or `Host` refused before CORS, preflights included, while the other paths keep their CORS policy;
+  - a CLI client with no `Origin` served;
+  - the body cap, `GET` and `DELETE`, a wrong content type, `/mcp` left out of the OpenAPI schema;
+  - a launch in either era scheduled with the request a chat job gets, a rejected launch scheduling nothing, the chat scheduling through the same helper;
+  - a server that cannot be built answered with 503;
+  - the default server answering without `GEMINI_API_KEY`.
 
 ```bash
 python -m pytest -q tests/test_algorithms.py tests/test_api.py tests/test_datacube.py tests/test_vectorize.py \
     tests/test_tiles.py tests/test_scenes.py tests/test_distribution.py tests/test_pipeline_distribution.py \
-    tests/test_severity_areas.py tests/test_pipeline_severity_areas.py
+    tests/test_severity_areas.py tests/test_pipeline_severity_areas.py tests/test_mcp_http.py
 ```
 
 They need no network and no database, and CI runs them on Python 3.11 with `requirements.txt` (third job). `tests/test_integration.py` is marked `integration` and calls real STAC APIs; it is not part of that command and is not run in CI.
@@ -748,7 +880,11 @@ The voice input is tested with Vitest in a simulated DOM (happy-dom) with fake t
   - typing, sending, closing the chat and unmounting all stop listening;
   - the message for a denied permission;
   - the job badge: the completion message with its coverage, the amber partial-coverage state, the failure reason;
-- the agent's reply text (`src/components/agentText.test.tsx`): the little Markdown the model uses (bold, code, bullets) is rendered, asterisks and hyphens that are not markup are left alone, and a reply is never interpreted as HTML.
+- the agent's reply text (`src/components/agentText.test.tsx`): the little Markdown the model uses (bold, code, bullets) is rendered, asterisks and hyphens that are not markup are left alone, and a reply is never interpreted as HTML;
+- the job link (`src/components/JobLink.test.tsx`, the API stubbed), the `view_url` of the MCP tools:
+  - a job polled while pending and running, then added and flown to as a chat result is, and polling stopped;
+  - an unknown job, a failed job, an API that does not answer at first, an invalid ID, no link;
+  - dismissing the message.
 
 ```bash
 cd frontend
@@ -902,7 +1038,7 @@ rows; that case passes on both models in the runs above.
 ## Limitations
 
 - **It is a prototype.**
-  - The API has no authentication and CORS is open.
+  - The API has no authentication and CORS is open, except on `/mcp`, which serves local origins only.
   - Sessions live in process memory.
   - Long analyses run on a thread pool inside the API process.
 - **The app does not enforce the third-party terms itself** (see [Third-party services and data](#third-party-services-and-data)):
@@ -946,7 +1082,7 @@ rows; that case passes on both models in the runs above.
   - The areas describe the covered part of the requested area only. For a low-coverage analysis they describe less than was asked for; the view comment asks the model to return `coverage_pct` with them.
   - Analyses that completed before the intervals were recorded have none, nor do `flood` and `lisa` (their class areas are in `agent.severity_areas`). With the threshold filter in `WHERE`, the sum is NULL both for "no distribution" and for "no pixel above the threshold"; the view comment documents the form that tells them apart, but that form gives 0, not NULL, if the query starts from `agent.analyses` with a `LEFT JOIN`. How a live model handles it has not been measured.
   - Areas are pixel counts times the pixel area of the UTM result grid, like the alert polygons' areas, with no correction for the projection's scale factor.
-  - `result.summary` (returned by `GET /jobs/{job_id}`) is unchanged: it is computed from the COG over the whole result grid, the margin outside the requested box included, and for a continuous index its `count_<n>` keys are not usable: each holds the pixel count of only the last distinct value that truncates to n (`_calculate_stats_from_cog` in `eo_brain/api/main.py`). The views read `result.value_distribution` instead.
+  - `result.summary` (returned by `GET /jobs/{job_id}`) is unchanged: it is computed from the COG over the whole result grid, the margin outside the requested box included, and for a continuous index its `count_<n>` keys are not usable: each holds the pixel count of only the last distinct value that truncates to n (`_calculate_stats_from_cog` in `eo_brain/api/main.py`). The views read `result.value_distribution` instead. `get_job_status` no longer passes this summary to a model.
 - **Coverage is measured on the result layer.** For `flood` it is the water index; a pixel counts as covered when any picked day saw it clear. The 80% threshold is a judgement (see [Scenes and coverage](#scenes-and-coverage)), not a calibrated value.
 - **The geocoder's choice rests on OSM names and Nominatim's importance.** The 90% ambiguity ratio is a judgement, not a calibrated value: a homonym further behind is resolved to the more important place without asking (Valencia, Spain over Valencia, Venezuela). The result names the place used, but the analysis runs on it. A place whose OSM names do not contain the user's words (a local or dialect name) is not found, and a descriptor without a kind ("dintorni di Siena") takes the town. The descriptor lists are fixed Italian and English words.
 - **The answer to a place question depends on the model.** Code pins the candidate when the model passes its text (or the place with words of one candidate only), and shows the model a note listing the candidates on the next request. It cannot check that the model read the user's answer correctly, and the live flow with a real model has not been measured.
@@ -962,6 +1098,15 @@ rows; that case passes on both models in the runs above.
   - It opens one database connection per query, with no pooling.
   - It does not back off on rate limits; it moves to the next model in the chain.
   - The role-level residual risk on `pg_catalog` and `information_schema` is described above.
+- **MCP endpoint** (see [MCP endpoint](#mcp-endpoint)):
+  - **Two client sessions were run, not an eval.** On 2026-11-29 Claude Code 2.1.332 (model `claude-sonnet-5-5`) spoke the 2026-07-28 revision and Codex CLI 0.167.0 (model `gpt-6-luna`) the 2025-06-18 one. Each ran one request end to end, and every figure in both answers matched the database ([docs/mcp-demo.md](docs/mcp-demo.md)). That shows that the handshake and the tools work with these two versions. The other three accepted revisions were exercised only by a scripted client and by the tests.
+  - **A first Codex session gave a wrong number.** `get_job_status` then relayed the job's raster summary, and the model added up its class pixel counts and reported them as the number of anomalies, without calling `query_database`. The status result no longer carries that summary (see [What is exposed](#what-is-exposed)); the recorded Codex session is the same request after the change.
+  - **No eval covers the client's model.** The `tools` suite measures Gemini in the chat. Which tool Claude or a Codex model calls for a request, and how well it follows the rules in the server's instructions, is not measured.
+  - **The needs-user guard covers one tool call.** In the chat the guard covers a whole request. Over MCP every tool call is its own request, so after a needs-user result nothing stops the client's model from calling again with other values. The instructions carry the chat's rule against it, and nothing enforces it. In the same way, the limit of two place lookups per request applies per call. The place question itself holds: the candidates are kept in the conversation, and an answer that names one runs on exactly that candidate.
+  - **The rate limits are global.** One client can use the whole budget, and the counts reset when the API restarts.
+  - **`get_job_status` has to be polled.** There is no progress notification and no tool that waits for a job, so the client's agent calls `get_job_status` again until the job ends.
+  - **Two data agents.** `query_database` over MCP runs its own data agent, with the same configuration and prompt as the chat's but its own instance. Each reads the view comments once per API process.
+  - **No authentication.** It is safe only on loopback.
 - **The SQL gate is tied to the pinned sqlglot version.** Re-run `tests/test_sql_gate.py` before upgrading it.
 - **The compose stack is a development setup.**
   - The frontend container runs the Vite dev server.
@@ -981,14 +1126,16 @@ rows; that case passes on both models in the runs above.
 backend/
   eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, executor, providers, validators, geocoder
   eo_brain/algorithms/   NDVI / NDWI / MNDWI / flood / LISA, vectorisation
-  eo_brain/api/          FastAPI app, raster tiles, vector tiles
+  eo_brain/api/          FastAPI app, raster tiles, vector tiles, the MCP endpoint (mcp.py: Origin guard, adapter)
+  eo_brain/mcp/          the MCP protocol, written by hand: both eras, sessions, tools (server.py); Origin rules, framing (transport.py)
   eo_brain/core/         STAC providers, the Dask data cube, scene selection (scenes.py), coverage (coverage.py), radiometry (radiometry.py), index value intervals (distribution.py), flood and LISA class areas (severity_areas.py)
   eo_brain/db/           schema (jobs, alert polygons, index value intervals, class areas), agent views, agent role, repositories
   evals/                 datasets, runner, scorers, stubs, synthetic seed
   tests/                 offline, DB-backed and original tests (fixtures/db_a27bebf: the SQL files before the class areas, for the upgrade test)
-frontend/                React + MapLibre dashboard and chat (src/api/config.ts: API URL; src/hooks/useSpeechInput.ts and micGesture.ts: voice input)
+frontend/                React + MapLibre dashboard and chat (src/api/config.ts: API URL; src/hooks/useSpeechInput.ts and micGesture.ts: voice input; src/components/JobLink.tsx: ?job= links)
   Dockerfile             frontend image (Vite dev server)
 docs/images/             the screenshot at the top of this README
+docs/mcp-demo.md         connecting Claude Code and Codex to /mcp, demo prompts
 .github/workflows/       CI: offline tests + scripted eval; PostGIS service for DB tests + SQL eval; original suite + tile server; frontend type check, tests, build
 Dockerfile               api image (Python 3.11)
 docker-compose.yml       db (PostGIS), api, frontend

@@ -368,6 +368,17 @@ def _coverage_facts(coverage: Any) -> Dict[str, Any]:
     return {k: coverage.get(k) for k in _COVERAGE_FACTS if k in coverage}
 
 
+# get_job_status does not pass on the job's result.summary: those are raster
+# statistics over the whole result grid, margin included, and for flood and
+# lisa pixel counts per class. An MCP client's model read the class pixel
+# counts as the number of anomalies. Zones, areas and index values have one
+# source, the stored rows behind query_database; the result says so.
+_FIGURES_NOTE = (
+    "This result has no counts, areas or index values. For how many zones, how much area "
+    "or what share, or the values of an index, call query_database."
+)
+
+
 def _window(start: Any, end: Any) -> Optional[str]:
     if not start or not end:
         return None
@@ -455,40 +466,35 @@ class _AllModelsFailed(RuntimeError):
     pass
 
 
-class Agent:
-    """Function-calling loop over the analysis tools, with injected dependencies."""
+@dataclass
+class ToolOutcome:
+    """One tool call run by ``ToolExecutor.call_tool``: its result and the jobs it created."""
+
+    result: Dict[str, Any]
+    created_jobs: List[str] = field(default_factory=list)
+
+
+class ToolExecutor:
+    """
+    The five tools without a model: validation, geocoding, job creation,
+    session context and the data agent. ``Agent`` adds the model loop on top;
+    the MCP endpoint (eo_brain/mcp/server.py) calls ``call_tool`` directly, so
+    a client that brings its own model goes through the same code.
+    """
 
     def __init__(
         self,
-        provider: LLMProvider,
         *,
-        models: Sequence[str],
         job_repo: Any,
         geocode: Callable[[str], GeocodingResult] = geocode_or_fail,
         sessions: Optional[SessionStore] = None,
         clock: Callable[[], datetime] = utc_now,
-        sleep: Callable[[float], None] = time.sleep,
-        max_tool_rounds: int = _MAX_TOOL_ROUNDS,
-        max_retries: int = _MAX_RETRIES,
-        backoff_base_sec: float = _BACKOFF_BASE_SEC,
-        system_prompt: str = SYSTEM_PROMPT,
-        tools: Sequence[ToolSpec] = tuple(TOOL_SPECS),
         data_agent: Any = None,
     ):
-        if not models:
-            raise ValueError("At least one model id is required")
-        self.provider = provider
-        self.models = list(models)
         self.job_repo = job_repo
         self.geocode = geocode
         self.sessions = sessions if sessions is not None else session_store
         self.clock = clock
-        self.sleep = sleep
-        self.max_tool_rounds = max_tool_rounds
-        self.max_retries = max_retries
-        self.backoff_base_sec = backoff_base_sec
-        self.system_prompt = system_prompt
-        self.tools = list(tools)
         self.data_agent = data_agent
         self._dispatch: Dict[str, Callable[..., Dict[str, Any]]] = {
             "launch_analysis": self._launch_analysis,
@@ -715,32 +721,6 @@ class Agent:
                 hits.append(c)
         return hits[0].result if len(hits) == 1 else None
 
-    def _pending_note(self, session_id: str) -> Optional[str]:
-        """Context for the turn after a place question (the model sees no history), shown once."""
-        if not session_id:
-            return None
-        session = self.sessions.get_or_create(session_id)
-        pending = session.get_context("pending_place")
-        if not pending or pending.get("note_shown"):
-            return None
-        pending["note_shown"] = True
-        listed = "; ".join(f"{i}) {c.label} ({c.kind})" for i, c in enumerate(pending["candidates"], 1))
-        algo = pending["algorithm"]
-        if pending.get("days_back") is not None:
-            period = f"{pending['days_back']} days"
-            pass_back = f"algorithm '{algo}' and days_back {pending['days_back']}"
-        else:
-            period = f"{pending['start_date']} to {pending['end_date']}"
-            pass_back = (f"algorithm '{algo}', start_date {pending['start_date']} and "
-                         f"end_date {pending['end_date']}")
-        return (
-            "[Context from the app, not written by the user: the previous reply asked the user to "
-            f"choose the place for '{pending['query']}' ({algo}, {period}). Candidates: {listed}. "
-            "If the message below chooses one of them (by number, name, province or region), call "
-            f"launch_analysis with location set to that candidate's text exactly as listed, "
-            f"{pass_back}. Otherwise ignore this context.]"
-        )
-
     def _get_job_status(self, ctx: _RequestContext, job_id: Optional[str] = None) -> Dict[str, Any]:
         if not job_id:
             if ctx.session_id:
@@ -767,8 +747,8 @@ class Agent:
         if job.status == "completed" and job.result:
             result_summary = {
                 "tile_url": job.result.get("tile_url"),
-                "summary": job.result.get("summary"),
                 "coverage": _coverage_facts(job.result.get("coverage")),
+                "figures": _FIGURES_NOTE,
             }
         params = job.params or {}
         return {
@@ -837,7 +817,7 @@ class Agent:
             ctx.last_query = result
         return result.to_tool_response()
 
-    # -- Loop --
+    # -- Dispatch --
 
     def _execute_tool_call(
         self, ctx: _RequestContext, fn_name: str, fn_args: Dict[str, Any]
@@ -872,6 +852,78 @@ class Agent:
             ctx.needs_user = str(result.get("error", ""))
         ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=result))
         return result
+
+    def call_tool(self, name: str, args: Dict[str, Any], *, session_id: str) -> ToolOutcome:
+        """
+        Run one tool call as a request of its own, with one clock reading, in
+        the context of ``session_id``. Never raises. The needs-user block lasts
+        for one request, so here it cannot outlast the call.
+        """
+        ctx = _RequestContext(session_id=session_id, now=self.clock())
+        result = self._execute_tool_call(ctx, name, dict(args))
+        return ToolOutcome(result=result, created_jobs=list(ctx.created_jobs))
+
+
+class Agent(ToolExecutor):
+    """Function-calling loop over the analysis tools, with injected dependencies."""
+
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        models: Sequence[str],
+        job_repo: Any,
+        geocode: Callable[[str], GeocodingResult] = geocode_or_fail,
+        sessions: Optional[SessionStore] = None,
+        clock: Callable[[], datetime] = utc_now,
+        sleep: Callable[[float], None] = time.sleep,
+        max_tool_rounds: int = _MAX_TOOL_ROUNDS,
+        max_retries: int = _MAX_RETRIES,
+        backoff_base_sec: float = _BACKOFF_BASE_SEC,
+        system_prompt: str = SYSTEM_PROMPT,
+        tools: Sequence[ToolSpec] = tuple(TOOL_SPECS),
+        data_agent: Any = None,
+    ):
+        if not models:
+            raise ValueError("At least one model id is required")
+        super().__init__(job_repo=job_repo, geocode=geocode, sessions=sessions, clock=clock,
+                         data_agent=data_agent)
+        self.provider = provider
+        self.models = list(models)
+        self.sleep = sleep
+        self.max_tool_rounds = max_tool_rounds
+        self.max_retries = max_retries
+        self.backoff_base_sec = backoff_base_sec
+        self.system_prompt = system_prompt
+        self.tools = list(tools)
+
+    def _pending_note(self, session_id: str) -> Optional[str]:
+        """Context for the turn after a place question (the model sees no history), shown once."""
+        if not session_id:
+            return None
+        session = self.sessions.get_or_create(session_id)
+        pending = session.get_context("pending_place")
+        if not pending or pending.get("note_shown"):
+            return None
+        pending["note_shown"] = True
+        listed = "; ".join(f"{i}) {c.label} ({c.kind})" for i, c in enumerate(pending["candidates"], 1))
+        algo = pending["algorithm"]
+        if pending.get("days_back") is not None:
+            period = f"{pending['days_back']} days"
+            pass_back = f"algorithm '{algo}' and days_back {pending['days_back']}"
+        else:
+            period = f"{pending['start_date']} to {pending['end_date']}"
+            pass_back = (f"algorithm '{algo}', start_date {pending['start_date']} and "
+                         f"end_date {pending['end_date']}")
+        return (
+            "[Context from the app, not written by the user: the previous reply asked the user to "
+            f"choose the place for '{pending['query']}' ({algo}, {period}). Candidates: {listed}. "
+            "If the message below chooses one of them (by number, name, province or region), call "
+            f"launch_analysis with location set to that candidate's text exactly as listed, "
+            f"{pass_back}. Otherwise ignore this context.]"
+        )
+
+    # -- Loop --
 
     def _run_tool_loop(self, model: str, message: str, ctx: _RequestContext) -> str:
         """
@@ -1002,7 +1054,20 @@ class Agent:
 # -- Default (production) agent, built lazily on first use --
 
 _default_agent: Optional[Agent] = None
+_default_tools: Optional[ToolExecutor] = None
 _default_lock = threading.Lock()
+
+
+def _data_agent_from_env(provider: LLMProvider, models: Sequence[str]) -> Any:
+    """The data agent on its own connection (AGENT_DATABASE_URL), or None when that is unset."""
+    agent_db_url = os.environ.get("AGENT_DATABASE_URL", "").strip()
+    if not agent_db_url:
+        logger.warning("AGENT_DATABASE_URL not set. query_database will be unavailable.")
+        return None
+    from eo_brain.agent.data_agent import DataAgent
+    from eo_brain.agent.sql_exec import ReadOnlyExecutor
+
+    return DataAgent(provider, models=list(models), executor=ReadOnlyExecutor(agent_db_url))
 
 
 def get_default_agent() -> Optional[Agent]:
@@ -1019,21 +1084,36 @@ def get_default_agent() -> Optional[Agent]:
 
             models = model_chain_from_env()
             provider = GeminiProvider()
-            data_agent = None
-            agent_db_url = os.environ.get("AGENT_DATABASE_URL", "").strip()
-            if agent_db_url:
-                from eo_brain.agent.data_agent import DataAgent
-                from eo_brain.agent.sql_exec import ReadOnlyExecutor
-
-                data_agent = DataAgent(provider, models=models, executor=ReadOnlyExecutor(agent_db_url))
-            else:
-                logger.warning("AGENT_DATABASE_URL not set. query_database will be unavailable.")
+            data_agent = _data_agent_from_env(provider, models)
             _default_agent = Agent(provider, models=models, job_repo=job_repo, data_agent=data_agent)
             logger.info(
                 f"Agent initialised (provider=gemini, models={models}, "
                 f"data_agent={'on' if data_agent else 'off'})"
             )
         return _default_agent
+
+
+def get_default_tools() -> ToolExecutor:
+    """
+    The tools for a client that brings its own model (the MCP endpoint). They
+    need no API key; only query_database does, for its data agent. Sessions
+    are a store of their own, apart from the chat's.
+    """
+    global _default_tools
+    with _default_lock:
+        if _default_tools is None:
+            from eo_brain.db.database import job_repo
+
+            data_agent = None
+            if os.environ.get("GEMINI_API_KEY"):
+                from eo_brain.agent.providers.gemini import GeminiProvider, model_chain_from_env
+
+                data_agent = _data_agent_from_env(GeminiProvider(), model_chain_from_env())
+            else:
+                logger.warning("GEMINI_API_KEY not set. query_database (its data agent) will be unavailable.")
+            _default_tools = ToolExecutor(job_repo=job_repo, sessions=SessionStore(), data_agent=data_agent)
+            logger.info(f"Tool executor initialised (data_agent={'on' if data_agent else 'off'})")
+        return _default_tools
 
 
 def chat(message: str, session_id: str) -> dict:
