@@ -8,9 +8,10 @@ evals/run.py - Eval runner for both agents.
 
 Suites:
 * ``tools`` (default) - text -> tool call for the orchestrator, including the
-  routing cases (query_database vs launch_analysis). Runs the real ``Agent``
+  routing cases (stored results vs new analysis). Runs the real ``Agent``
   loop, dispatch and validators; geocoding, job storage, the clock and the
-  data agent are stubbed (evals/stubs.py), so no network and no database.
+  data agent are stubbed, and the analytics catalog answers every query with
+  no rows (evals/stubs.py), so no network and no database.
 * ``sql`` - question -> SQL -> rows for the data agent, on a throwaway
   database with the SYNTHETIC seed (evals/sql_suite.py). Needs a PostGIS
   superuser URL (``--admin-url`` or ``TEST_DATABASE_URL``); the runner
@@ -64,6 +65,7 @@ from evals.provider_guard import (
 from evals.scoring import CaseResult, errored_case, not_run_case, score_case, summarize
 from evals.stubs import (
     FIXED_NOW, InMemoryJobRepository, StubDataAgent, StubGeocoder, load_recorded_searches,
+    routing_catalog,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -162,6 +164,7 @@ def run_case(case: Dict[str, Any], *, provider, models: List[str], gazetteer, sl
         clock=lambda: FIXED_NOW,
         sleep=sleep,
         data_agent=StubDataAgent(),
+        catalog=routing_catalog(),
     )
     session_id = f"eval-{case['id']}"
 
@@ -216,7 +219,7 @@ def print_summary(summary: Dict[str, Any], stop_reason: Optional[str] = None) ->
     print(f"tool-selection accuracy {_fmt_rate(summary['tool_selection_accuracy'])}")
     print(f"argument accuracy       {_fmt_rate(summary['argument_accuracy'])}")
     print(f"correct-refusal rate    {_fmt_rate(summary['correct_refusal_rate'])}")
-    print(f"routing accuracy        {_fmt_rate(summary['routing_accuracy'])}  (query_database vs launch_analysis)")
+    print(f"routing accuracy        {_fmt_rate(summary['routing_accuracy'])}  (stored results vs new analysis)")
     print(f"skill loading accuracy  {_fmt_rate(summary['skill_loading_accuracy'])}  "
           f"(cases with expect.skills_loaded; skills read in {summary['cases_with_skills_loaded']} case(s))")
     print(f"false refusals          {summary['false_refusals']}")

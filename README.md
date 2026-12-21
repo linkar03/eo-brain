@@ -113,15 +113,25 @@ flowchart LR
     GATE --> EXEC["Read-only executor<br/>sql_exec.py"]
     EXEC -->|role agent_reader| VIEWS[("schema agent<br/>curated views")]
     VIEWS -. reads .-> JOBS
+
+    ORCH -->|"run_catalog_query<br/>load_existing_analysis"| TB["MCP Toolbox for Databases<br/>mcp-toolbox/tools.yaml"]
+    TB -->|role agent_reader| VIEWS
+    ORCH -. Toolbox down: same statement .-> EXEC
 ```
 
-The orchestrator is a manual function-calling loop. The model sees five action tools:
+The orchestrator is a manual function-calling loop. The model sees seven action tools:
 
 1. `launch_analysis`
 2. `get_job_status`
 3. `list_capabilities`
 4. `rerun_with_different_algorithm`
 5. `query_database`
+6. `run_catalog_query`: one of eight fixed, parameterized read-only queries
+   (`mcp-toolbox/tools.yaml`), served by MCP Toolbox for Databases, or run in process on the data
+   agent's read-only connection when Toolbox is down (see
+   [docs/mcp-and-enterprise-gcp.md](docs/mcp-and-enterprise-gcp.md))
+7. `load_existing_analysis`: puts a stored analysis on the map and makes it the analysis of the
+   conversation
 
 and two read-only skill tools, `load_skill` and `read_skill_reference`. The system prompt is a short
 core of rules plus a one-line index of the skills in `eo_brain/skills/` (agentskills.io folders: a
@@ -131,7 +141,7 @@ and one of its references only when the instructions are not enough. A clear lau
 Code executes every call and returns a structured result. Each request is capped at 7 model rounds, of
 which at most 5 may call an action tool; a round that only reads skills does not count towards the 5.
 
-The same five tools are served at `/mcp` to agents that bring their own model, such as Claude Code
+The same seven tools are served at `/mcp` to agents that bring their own model, such as Claude Code
 or Codex. There the client's model takes the place of this loop, and code on this side still
 executes every call (see [MCP endpoint](#mcp-endpoint)).
 
@@ -544,9 +554,10 @@ docker compose up --build
 - Frontend: <http://localhost:5173>
 - API: <http://localhost:8001>, with OpenAPI docs at `/docs`
 - MCP endpoint for Claude Code or Codex: `http://localhost:8001/mcp` (see [MCP endpoint](#mcp-endpoint))
+- MCP Toolbox for Databases, the eight catalog queries: `http://localhost:5000/mcp` (see [docs/mcp-and-enterprise-gcp.md](docs/mcp-and-enterprise-gcp.md))
 - PostGIS: `localhost:5433`
 
-All three ports are published on `127.0.0.1` only: the API has no authentication and the database superuser is `postgres`/`postgres`.
+All these ports are published on `127.0.0.1` only: the API has no authentication and the database superuser is `postgres`/`postgres`.
 
 The database init scripts (`schema.sql`, `schema_vectors.sql`, `agent_views.sql`, `agent_role.sql`, and `agent_role_password.sh` to set the role password from `AGENT_DB_PASSWORD`) run **only on an empty data volume**. To add the data agent to an existing volume, or to bring one up to date (the tables `index_value_bins` and `severity_class_areas`, the unique key on `jobs (id, algorithm)` that the second one references, and the views `agent.index_value_distribution` and `agent.severity_areas` were added later), apply the scripts by hand, in this order; they are idempotent, and they keep the rows already stored. The same holds after a change to the view comments in `agent_views.sql`: the data agent's prompt is built from the comments stored in the database, read once per API process, so apply the file and restart the API:
 
@@ -557,7 +568,7 @@ docker compose exec -T db psql -U postgres -d eo_brain < backend/eo_brain/db/age
 docker compose exec db psql -U postgres -d eo_brain -c "ALTER ROLE agent_reader PASSWORD '<your AGENT_DB_PASSWORD>'"
 ```
 
-Without `GEMINI_API_KEY` the chat answers that the agent is not configured. The map and manual analyses still work. Without `AGENT_DATABASE_URL`, the `query_database` tool reports that it is not configured.
+Without `GEMINI_API_KEY` the chat answers that the agent is not configured. The map and manual analyses still work. Without `AGENT_DATABASE_URL`, the `query_database` tool reports that it is not configured. When the `toolbox` service is stopped, `run_catalog_query` runs the same queries in the api on `AGENT_DATABASE_URL`.
 
 ## Configuration
 
@@ -567,7 +578,10 @@ Without `GEMINI_API_KEY` the chat answers that the agent is not configured. The 
 | `GEMINI_MODEL` | api | Primary model id. Empty means the default in `providers/gemini.py`. |
 | `GEMINI_FALLBACK_MODELS` | api | Comma-separated fallback chain, tried in order. |
 | `AGENT_DB_PASSWORD` | db init, api | Password of `agent_reader`. |
-| `AGENT_DATABASE_URL` | api | The data agent's own connection, as `agent_reader`. compose builds it for you. |
+| `AGENT_DATABASE_URL` | api | The data agent's own connection, as `agent_reader`, also used by `run_catalog_query` when Toolbox is down. compose builds it for you. |
+| `MCP_TOOLBOX_URL` | api | MCP Toolbox for Databases (`run_catalog_query`); compose sets `http://toolbox:5000`. Unset: the catalog queries run in the api only. |
+| `MCP_TOOLBOX_TOOLSET`, `MCP_TOOLBOX_AUTH` | api | Serve one Toolbox toolset (`eo-readonly-analytics`); `id_token` sends a Google ID token (Toolbox behind Cloud Run IAM). |
+| `MCP_TOOLBOX_IMAGE`, `MCP_TOOLBOX_PORT` | compose | The Toolbox image (default `toolbox:1.21.0`) and host port (default 5000). |
 | `DATABASE_URL` | api | The app's connection, used for jobs and results. Default `postgresql://postgres:postgres@localhost:5432/eo_brain`. |
 | `DB_POOL_MIN`, `DB_POOL_MAX` | api | Size of the app's connection pool (default 2 and 20). |
 | `STAC_PROVIDER` | api | Provider for `/analyze` requests that name none (default `element84-s2`). The agent always uses `element84-s2`. |
@@ -588,7 +602,7 @@ Override them through the environment rather than editing code.
 
 ## MCP endpoint
 
-The API serves the five orchestrator tools over the [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) at `/mcp`, on the Streamable HTTP transport. An agent with its own model, such as Claude Code or Codex, can launch analyses, follow them and ask about stored results. The client's model chooses the tool and its arguments. Everything after that runs on this side, through the code the chat runs.
+The API serves the seven orchestrator tools over the [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) at `/mcp`, on the Streamable HTTP transport. An agent with its own model, such as Claude Code or Codex, can launch analyses, follow them and ask about stored results. The client's model chooses the tool and its arguments. Everything after that runs on this side, through the code the chat runs.
 
 To connect a client, start the stack ([Quickstart](#quickstart-docker-compose)). Then:
 
@@ -603,10 +617,10 @@ Both commands were checked against `claude mcp add --help` (Claude Code 2.1.332)
 
 ### What is exposed
 
-- **Tools:** `launch_analysis`, `get_job_status`, `list_capabilities`, `rerun_with_different_algorithm` and `query_database`, and nothing else. Their names, descriptions and input schemas are those of `TOOL_SPECS` (`eo_brain/agent/brain.py`), in the same order. A test fails if `tools/list` drifts from them.
+- **Tools:** `launch_analysis`, `get_job_status`, `list_capabilities`, `rerun_with_different_algorithm`, `query_database`, `run_catalog_query` and `load_existing_analysis`, and nothing else. Their names, descriptions and input schemas are those of `TOOL_SPECS` (`eo_brain/agent/brain.py`), in the same order. A test fails if `tools/list` drifts from them.
 - **The guards stay on the server.** A call runs through `ToolExecutor.call_tool`, the dispatch the chat's loop uses (`Agent` extends `ToolExecutor`). That covers the validators, the geocoder and its place question, the session context and the data agent behind the SQL gate and the read-only role (see [The deterministic boundary](#the-deterministic-boundary)).
 - **Rejections are tool results.** A validator rejection, a failed tool or an unknown or missing argument comes back with `isError: true`. The text is the result the chat model would get, so the client's model can relay it or correct its call. An unknown tool or arguments that are not an object are a JSON-RPC error (`-32602`). A job that failed is a successful `get_job_status` result.
-- **`query_database` takes the question in words** and runs the internal data agent: the client never sends SQL. It needs `GEMINI_API_KEY` and `AGENT_DATABASE_URL`. Without them the result says the data agent is not configured. The other four tools call no model and need neither.
+- **`query_database` takes the question in words** and runs the internal data agent: the client never sends SQL. It needs `GEMINI_API_KEY` and `AGENT_DATABASE_URL`. Without them the result says the data agent is not configured. The other six tools call no model and need no key; `run_catalog_query` needs MCP Toolbox (`MCP_TOOLBOX_URL`) or `AGENT_DATABASE_URL`.
 - **`get_job_status` carries no figures.** It returns the status, the progress message, the coverage facts and the tile URL, and a note that counts, areas and index values come from `query_database`. It does not pass on the job's raster summary (`result.summary`): those are statistics of the whole result grid, and for `flood` and `lisa` pixel counts per class, which read as figures they are not. This holds for the chat as well, since the tool is the same.
 - **A job starts like a chat job.** After a launch or a rerun, the endpoint schedules the job with the helper `POST /api/chat` uses (`_schedule_pending_job` in `eo_brain/api/main.py`).
 - **`view_url`.** Every result that names a job and is not an error adds `view_url`, `http://localhost:5173/?job=<id>` by default (`WEB_APP_URL`). The web app opens such a link (`frontend/src/components/JobLink.tsx`): it waits while the job is pending or running, polling as the chat does. Then it adds the layer as for a chat result and flies to it. An invalid ID, an unknown job or a failed job gets a message instead.
@@ -658,20 +672,20 @@ One conversation is one orchestrator session with the same ID. It holds the late
 The chat caps one request (7 model rounds with at most 5 of actions, 2 place lookups), but an external agent can send any number of requests. The tools specification asks servers to rate-limit tool calls. So, for the whole server:
 
 - at most 10 job-creating calls (`launch_analysis` and `rerun_with_different_algorithm` together) in any 10 minutes, because every analysis loads satellite data;
-- at most 30 `query_database` calls in any 10 minutes, because every question runs the data agent's model.
+- at most 30 database questions (`query_database` and `run_catalog_query` together) in any 10 minutes, because every `query_database` question runs the data agent's model and every one of them queries the database.
 
 A call over the limit gets an `isError` result with `retry_after_sec`.
 
 ### Written by hand, on purpose
 
-The protocol is about 920 lines of standard-library Python (`eo_brain/mcp/`), plus a FastAPI adapter (`eo_brain/api/mcp.py`). It uses no `mcp` package or other MCP library, so it adds no dependency to the image. It can be read in one sitting, and it is tested offline without an HTTP framework. The cost is that it implements only what five tools and a fixed set of resources over HTTP need, and a new revision of the protocol has to be added by hand.
+The protocol is about 930 lines of standard-library Python (`eo_brain/mcp/`), plus a FastAPI adapter (`eo_brain/api/mcp.py`). It uses no `mcp` package or other MCP library, so it adds no dependency to the image. It can be read in one sitting, and it is tested offline without an HTTP framework. The cost is that it implements only what seven tools and a fixed set of resources over HTTP need, and a new revision of the protocol has to be added by hand.
 
 Not implemented:
 
 - the stdio transport, and the HTTP+SSE transport of 2024-11-05;
 - any message from the server that was not asked for: no `GET` stream, no notifications, no requests to the client (sampling, elicitation, roots), no `input_required` results;
 - progress notifications, cancellation, stream resumability (`Last-Event-ID`), and SSE replies to `tools/call` (every reply is one JSON body);
-- prompts, completions, logging, resource subscriptions and templates, the tasks extension, `extensions`, pagination (five tools and ten resources fit one page), `x-mcp-header`;
+- prompts, completions, logging, resource subscriptions and templates, the tasks extension, `extensions`, pagination (seven tools and ten resources fit one page), `x-mcp-header`;
 - authorization of any kind (see below).
 
 ### Security: loopback only
@@ -798,13 +812,16 @@ These need no network, no database and no LLM. They cover:
   - sessions: expiry, the cap, the protocol-version header in a session;
   - the `Origin` and `Host` rules;
   - the instructions: their length, and their rules being the orchestrator's own (core rules and skill key rules);
-  - the skills as resources, in both eras (`tests/test_skills.py`).
+  - the skills as resources, in both eras (`tests/test_skills.py`);
+- the analytics catalog (`tests/test_toolbox_client.py`): the rules of `mcp-toolbox/tools.yaml` (read-only annotations, agent views only, no geometry out, every `LIMIT` a parameter capped at 100), the chat tool spec against it, argument checks, the MCP client against a stand-in Toolbox over HTTP (headers, errors, SSE, timeouts, the availability cache, ID tokens), the fallback to the in-process executor, `run_catalog_query` and `load_existing_analysis` in the chat and over `/mcp`;
+- the enterprise pack (`tests/test_adk_structure.py`), read as source without `google-adk`: what `enterprise/adk_agent/agent.py` exports and wires, the skill folders it loads, the callbacks' parameter names, and the Cloud Run manifests in `deploy/gcp/`.
 
 ```bash
 python -m pytest -q tests/test_agent_*.py tests/test_evals.py \
     tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py \
     tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py \
-    tests/test_mcp_server.py tests/test_skills.py
+    tests/test_mcp_server.py tests/test_skills.py \
+    tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py
 ```
 
 One test in `tests/test_scenes.py` and one in `tests/test_distribution.py` need pyproj (in `requirements.txt`) and are skipped without it; the original suite below runs them.
@@ -819,7 +836,8 @@ These are marked `db` and skipped unless `TEST_DATABASE_URL` is set. Each run cr
 - the scripted SQL suite;
 - the `Values:` lists in the view comments (`tests/test_db_view_values.py`), the coverage columns read back from the seeded results, and the thresholds their comments state (80% coverage, 95% cloud, the 50,000-zone limit, NDVI 0.3 for vegetation, the flood water-index thresholds) against the Python constants;
 - the index value distribution (`tests/test_db_index_distribution.py`): threshold, range and share queries on the seeded intervals (the 0.64 / 0.65 and -0.01 / 0.00 edges included), shares that stay relative to the whole analysis under a filter, `value_mean` / `value_min` / `value_max` read from the distribution block and not from `result.summary`, interval pixel counts equal to `covered_px`, the table's checks, the cascade on job deletion, `agent_reader` reading the view but not the table, and `JobRepository.complete` writing, replacing and (on a bad row) skipping the intervals without failing the job;
-- the class areas (`tests/test_db_severity_areas.py`): the rows of `agent.severity_areas` and their areas and shares on the seed, shares adding up to 100, NULL for an analysis with no recorded areas and 0 for an empty class, the zone-size columns of `agent.analyses`, zones plus small patches equal to the class area, LISA zones with an outlier quadrant, `agent_reader` reading the view but not the table, the cascade, the table's checks and foreign key, `JobRepository.complete` writing, replacing and (on a bad row) skipping the classes without failing the job; and the upgrade: a database built with the SQL files of commit a27bebf (`tests/fixtures/db_a27bebf/`), holding rows, brought up to date with the current files run twice, keeps every row, reads its old analyses as "not available", and ends with the same agent views, columns, comments and grants as a fresh database.
+- the class areas (`tests/test_db_severity_areas.py`): the rows of `agent.severity_areas` and their areas and shares on the seed, shares adding up to 100, NULL for an analysis with no recorded areas and 0 for an empty class, the zone-size columns of `agent.analyses`, zones plus small patches equal to the class area, LISA zones with an outlier quadrant, `agent_reader` reading the view but not the table, the cascade, the table's checks and foreign key, `JobRepository.complete` writing, replacing and (on a bad row) skipping the classes without failing the job; and the upgrade: a database built with the SQL files of commit a27bebf (`tests/fixtures/db_a27bebf/`), holding rows, brought up to date with the current files run twice, keeps every row, reads its old analyses as "not available", and ends with the same agent views, columns, comments and grants as a fresh database;
+- the analytics catalog (`tests/test_db_toolbox_sql.py`): the eight statements of `mcp-toolbox/tools.yaml` run as `agent_reader` with driver-bound values, only scalar columns out, the seed's known answers, 0 apart from NULL, the `LIMIT` cap; and, without a database, `deploy/gcp/tools.cloudsql.yaml` holding exactly the same tools.
 
 ```bash
 docker run --rm -d --name eo-brain-test-db -e POSTGRES_PASSWORD=postgres \
@@ -828,7 +846,7 @@ docker run --rm -d --name eo-brain-test-db -e POSTGRES_PASSWORD=postgres \
 until docker exec eo-brain-test-db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
 export TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres
 python -m pytest -q -m db tests/test_db_agent.py tests/test_sql_evals.py tests/test_db_view_values.py \
-    tests/test_db_index_distribution.py tests/test_db_severity_areas.py
+    tests/test_db_index_distribution.py tests/test_db_severity_areas.py tests/test_db_toolbox_sql.py
 docker stop eo-brain-test-db
 ```
 
@@ -913,7 +931,8 @@ CI runs the type check, these tests and `vite build` on Node 24 (fourth job).
 - follow-ups that rely on session memory;
 - status lookups;
 - refusals, such as out-of-scope requests, impossible ranges and prompt injection;
-- routing between `query_database` and `launch_analysis`;
+- routing between stored results and a new analysis (`query_database`, `run_catalog_query`, `load_existing_analysis` versus `launch_analysis`);
+- the analytics catalog: five cases tagged `catalog`. A question about the analysis of the conversation must reach the right catalog query on that analysis (dense green, mapped zones), two given ids the comparison, and "show / open" a stored analysis `load_existing_analysis` with no job created. In this suite every catalog query answers with no rows. **They have not been run against a live model.**
 - which place: six cases tagged `place`, on recorded Nominatim responses. The valley phrasing and the comma-less phrasing must create the job in the Casentino region (`place` checks where the job went, not what the model wrote); the bare "Casentino" must end in a question listing the candidates, with no job (`expect.place_choice`); the answer to that question must launch on the chosen candidate; "piana di Pisa", where only the city is known, must be a question; and a model that picks a candidate itself after the question is refused (a `guard` case).
 - calendar periods: eleven cases tagged `calendar`, added after the live runs of 2026-11-26 together with the calendar-period support and its prompt rules. **They have not been run against a live model.**
   - Six ask, in Italian and English, for named days ("1 June to 15 July 2025"), months ("August to September 2025"; "in August", in both languages, with no year) or a period up to today ("from 1 December 2025 to today"; "from 20 December to today", with no year). Each passes only if the job ran on the expected dates (`period`), whichever form the model used to ask for them. The Fiesole case is the live failure of 2026-11-27 (see [The deterministic boundary](#the-deterministic-boundary)), with its year moved before the stubbed date.
@@ -1132,7 +1151,7 @@ rows; that case passes on both models in the runs above.
 
 ```
 backend/
-  eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, executor, providers, validators, geocoder
+  eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, executor, analytics catalog and Toolbox client (toolbox_client.py), providers, validators, geocoder
   eo_brain/algorithms/   NDVI / NDWI / MNDWI / flood / LISA, vectorisation
   eo_brain/api/          FastAPI app, raster tiles, vector tiles, the MCP endpoint (mcp.py: Origin guard, adapter)
   eo_brain/mcp/          the MCP protocol, written by hand: both eras, sessions, tools (server.py); Origin rules, framing (transport.py)
@@ -1144,9 +1163,13 @@ frontend/                React + MapLibre dashboard and chat (src/api/config.ts:
   Dockerfile             frontend image (Vite dev server)
 docs/images/             the screenshot at the top of this README
 docs/mcp-demo.md         connecting Claude Code and Codex to /mcp, demo prompts
+docs/mcp-and-enterprise-gcp.md  the analytics catalog, MCP Toolbox, and the Google Cloud blueprint
+mcp-toolbox/tools.yaml   the analytics catalog: eight read-only queries for MCP Toolbox for Databases
+deploy/gcp/              the same catalog on Cloud SQL, Cloud Run manifests for Toolbox and the api
+enterprise/adk_agent/    the assistant as a Google ADK agent (optional requirements-adk.txt)
 .github/workflows/       CI: offline tests + scripted eval; PostGIS service for DB tests + SQL eval; original suite + tile server; frontend type check, tests, build
 Dockerfile               api image (Python 3.11)
-docker-compose.yml       db (PostGIS), api, frontend
+docker-compose.yml       db (PostGIS), api, frontend, toolbox (MCP Toolbox for Databases)
 requirements.txt         full backend stack; requirements-ci.txt: the subset CI installs
 .env.example             settings to copy into .env (git-ignored)
 .dockerignore            also frontend/.dockerignore: keep .env, virtualenvs, node_modules out of the images

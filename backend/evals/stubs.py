@@ -156,6 +156,34 @@ class InMemoryJobRepository:
     def all(self) -> List[JobRecord]:
         return list(self._jobs.values())
 
+    def list_recent(self, limit: int = 20) -> List[JobRecord]:
+        jobs = sorted(self._jobs.values(), key=lambda j: (j.created_at, j.id.int), reverse=True)
+        return jobs[:limit]
+
+
+class EmptyQueryExecutor:
+    """
+    Stand-in for the read-only executor behind the analytics catalog in the
+    tool-routing suite: the real catalog checks the arguments, and every
+    query answers with no rows. Records (sql, params) of each call.
+    """
+
+    def __init__(self):
+        self.calls: List[tuple] = []
+
+    def execute(self, sql: str, params=None):
+        from eo_brain.agent.sql_exec import QueryResult
+
+        self.calls.append((sql, dict(params or {})))
+        return QueryResult(columns=[], rows=[], row_count=0, truncated=False)
+
+
+def routing_catalog():
+    """The real analytics catalog (mcp-toolbox/tools.yaml) on an EmptyQueryExecutor, without Toolbox."""
+    from eo_brain.agent.toolbox_client import AnalyticsCatalog, load_catalog
+
+    return AnalyticsCatalog(load_catalog(), executor=EmptyQueryExecutor())
+
 
 class StubDataAgent:
     """

@@ -816,7 +816,7 @@ def analytics_rule(opening: str) -> str:
 
 
 def test_prompt_states_a_threshold_with_every_figure_that_depends_on_one():
-    assert "when you answer with figures from query_database (thresholds, flood, LISA, zones, areas)" in SYSTEM_PROMPT
+    assert "when you answer with stored figures (thresholds, flood, LISA, zones, areas)" in SYSTEM_PROMPT
     rule = analytics_rule("An area or share that depends on an index threshold")
     assert "stated with that threshold, from the threshold column of the rows" in rule
     assert "if the user named none, say it is the app's default" in rule

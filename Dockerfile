@@ -16,6 +16,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend .
+# The analytics catalog: served by MCP Toolbox, and run in process when it is down.
+COPY mcp-toolbox/tools.yaml mcp-toolbox/tools.yaml
 
 # Create output directory
 RUN mkdir -p /app/output

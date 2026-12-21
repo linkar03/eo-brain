@@ -70,6 +70,15 @@ from eo_brain.agent.llm import (
 from eo_brain.agent.session import SessionStore, session_store
 from eo_brain.agent.skills import SkillError, SkillRegistry, default_registry
 from eo_brain.agent.spoken import prepare_spoken_text
+from eo_brain.agent.sql_exec import QueryError
+from eo_brain.agent.toolbox_client import (
+    CATALOG_QUERIES,
+    SOURCE_LOCAL,
+    SOURCE_TOOLBOX,
+    CatalogError,
+    CatalogUnavailable,
+    ToolboxToolError,
+)
 from eo_brain.agent.validators import (
     Period,
     ValidationError,
@@ -100,6 +109,9 @@ _MAX_ACTION_ROUNDS = 5
 _MAX_GEOCODES_PER_REQUEST = 2
 _DEFAULT_DAYS_BACK = 30
 _PROVIDER_NAME = "element84-s2"
+# load_existing_analysis without Toolbox or the analytics database: how many
+# of the latest jobs are searched for a place name.
+_MAX_STORED_SCAN = 200
 
 _MAX_ROUNDS_TEXT = "Analysis request is being processed."
 
@@ -287,6 +299,53 @@ TOOL_SPECS: List[ToolSpec] = [
             "required": ["question"],
         },
     ),
+    ToolSpec(
+        name="run_catalog_query",
+        description=(
+            "Read-only. One of eight fixed, parameterized queries over stored analyses (no SQL is "
+            "written): list_recent_analyses (algorithm, location_pattern, status, limit_rows); "
+            "get_analysis_details, get_severity_class_areas, get_mapped_zones_summary (analysis_id); "
+            "get_index_area_above_threshold (analysis_id, threshold); get_index_area_in_range "
+            "(analysis_id, value_from, value_to); get_top_alert_zones (analysis_id, severity_label, "
+            "limit_rows); compare_analyses_in_area (analysis_id_a, analysis_id_b). Pass only the "
+            "arguments of the chosen query; omit analysis_id for the analysis of this conversation."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "enum": list(CATALOG_QUERIES)},
+                "analysis_id": {"type": "string", "description": "Analysis UUID."},
+                "analysis_id_a": {"type": "string", "description": "First analysis UUID (compare)."},
+                "analysis_id_b": {"type": "string", "description": "Second analysis UUID (compare)."},
+                "threshold": {"type": "number", "description": "Index value, -1 to 1."},
+                "value_from": {"type": "number", "description": "Lower edge, inclusive, -1 to 1."},
+                "value_to": {"type": "number", "description": "Upper edge, exclusive, -1 to 1."},
+                "severity_label": {"type": "string", "enum": ["watch", "suspect", "alert"]},
+                "algorithm": {"type": "string", "enum": ["ndvi", "ndwi", "mndwi", "flood", "lisa"]},
+                "location_pattern": {"type": "string", "description": "Part of the stored place name."},
+                "status": {"type": "string", "enum": ["pending", "processing", "completed", "failed"]},
+                "limit_rows": {"type": "integer", "description": "1 to 100."},
+            },
+            "required": ["query"],
+        },
+    ),
+    ToolSpec(
+        name="load_existing_analysis",
+        description=(
+            "Show an analysis that already exists on the map and make it the analysis of this "
+            "conversation (for follow-up questions and 'same area'). Give its analysis_id, or a place "
+            "(and optionally the analysis type) for the latest completed analysis there. Never "
+            "starts an analysis."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "analysis_id": {"type": "string", "description": "The analysis UUID."},
+                "location": {"type": "string", "description": "Part of the stored place name, e.g. 'Valencia'."},
+                "algorithm": {"type": "string", "description": "ndvi, ndwi, mndwi, flood or lisa. Optional."},
+            },
+        },
+    ),
 ]
 
 # -- Skill tools (progressive disclosure; see skills.py) --
@@ -322,7 +381,7 @@ def skill_tool_specs(registry: SkillRegistry) -> List[ToolSpec]:
 
 
 SKILL_TOOL_SPECS: List[ToolSpec] = skill_tool_specs(default_registry())
-# What the chat model sees: the five action tools, then the two skill tools.
+# What the chat model sees: the seven action tools, then the two skill tools.
 # The MCP endpoint serves TOOL_SPECS only; it serves the skills as resources.
 AGENT_TOOL_SPECS: List[ToolSpec] = [*TOOL_SPECS, *SKILL_TOOL_SPECS]
 
@@ -354,10 +413,12 @@ CORE_RULES: Tuple[PromptRule, ...] = (
         "when it looks long; never shorten or shift it."
     )),
     PromptRule("route", (
-        "Questions about analyses that already exist (how many, how much area, which ones, compare, "
-        "status history) -> query_database with the question; never launch an analysis to answer "
-        "them. \"Is it done?\" and why the map of an analysis of this conversation looks the way it "
-        "does -> get_job_status."
+        "Questions about analyses that already exist: about the analysis of this conversation or a "
+        "given analysis id, run_catalog_query when one of its queries fits; anything else (how many, "
+        "which ones, the latest of a kind, overlaps, status history) -> query_database with the "
+        "question. Never launch an analysis to answer them. \"Show\" or \"open\" a stored analysis "
+        "-> load_existing_analysis. \"Is it done?\" and why the map of an analysis of this "
+        "conversation looks the way it does -> get_job_status."
     )),
     PromptRule("errors", (
         "If a tool returns an error, relay the exact error message to the user as a helpful suggestion. "
@@ -372,8 +433,8 @@ CORE_RULES: Tuple[PromptRule, ...] = (
     ), mcp=True),
     PromptRule("numbers", (
         "Never fabricate job IDs, URLs, numbers or analysis results: only state numbers that appear in "
-        "tool results (for query_database: in the returned rows). If query_database returns status "
-        "\"refused\" or \"failed\", say so plainly; do not guess."
+        "tool results (for run_catalog_query and query_database: in the returned rows). If one of "
+        "them returns status \"refused\" or \"failed\", say so plainly; do not guess."
     ), mcp=True),
     PromptRule("unsupported", (
         "Never run analyses the user did not request. If the user asks for something the analyses above "
@@ -390,7 +451,7 @@ SKILLS_GUIDE = (
     "SKILLS hold the detailed guidance; load one with load_skill(name). A clear launch (\"ndvi "
     "firenze\", \"flood Valencia last week\") needs none: call launch_analysis directly. Load the "
     "matching skill first when you explain coverage or why a map looks the way it does, when you "
-    "answer with figures from query_database (thresholds, flood, LISA, zones, areas), when the period "
+    "answer with stored figures (thresholds, flood, LISA, zones, areas), when the period "
     "or the place needs reading, and for a reply that will be spoken. Call read_skill_reference only "
     "for a reference the loaded skill lists."
 )
@@ -403,7 +464,7 @@ def build_system_prompt(registry: SkillRegistry, rules: Sequence[PromptRule] = C
         "areas using real satellite data (Sentinel-2, Landsat).\n\n"
         "ANALYSES: ndvi (vegetation health), ndwi and mndwi (water), flood (water extent with severity "
         "classes), lisa (spatial anomalies in vegetation). Questions about analyses already run are "
-        "answered from stored results with query_database.\n\n"
+        "answered from stored results with run_catalog_query or query_database.\n\n"
         f"RULES:\n{numbered}\n\n"
         f"{SKILLS_GUIDE}\n{registry.index()}\n"
     )
@@ -484,18 +545,30 @@ class ToolInvocation:
     ms: Optional[int] = None  # wall time of the handler
 
 
-def tool_source(name: str) -> str:
-    """Where a tool's answer comes from, for the trace: the SQL gate of the data agent, the skills, or this code."""
+# Tools whose result names where it came from: MCP Toolbox, or the
+# in-process read-only executor (see toolbox_client).
+_SOURCED_TOOLS = frozenset({"run_catalog_query", "load_existing_analysis"})
+_QUERY_TOOLS = frozenset({"query_database", "run_catalog_query"})
+
+
+def tool_source(name: str, result: Optional[Dict[str, Any]] = None) -> str:
+    """
+    Where a tool's answer comes from, for the trace: MCP Toolbox, SQL on the
+    data agent's read-only connection, the skills, or this code.
+    """
     if name == "query_database":
         return "data_agent_sql"
     if name in SKILL_TOOLS:
         return "skills"
+    source = (result or {}).get("source")
+    if name in _SOURCED_TOOLS and source in (SOURCE_TOOLBOX, SOURCE_LOCAL):
+        return source
     return "native"
 
 
 def tool_ok(inv: ToolInvocation) -> bool:
     result = inv.result or {}
-    if inv.name == "query_database":
+    if inv.name in _QUERY_TOOLS:
         return result.get("status") == "ok"
     return "error" not in result
 
@@ -510,7 +583,7 @@ def args_summary(args: Dict[str, Any]) -> str:
 
 def trace_entry(inv: ToolInvocation) -> Dict[str, Any]:
     """One action call as the client sees it: name, source, outcome, latency, arguments in short."""
-    return {"name": inv.name, "source": tool_source(inv.name), "ok": tool_ok(inv),
+    return {"name": inv.name, "source": tool_source(inv.name, inv.result), "ok": tool_ok(inv),
             "ms": inv.ms, "args_summary": args_summary(inv.args)}
 
 
@@ -526,8 +599,9 @@ class _RequestContext:
     # date validation and every window (set by run(), else on first use).
     now: Optional[datetime] = None
     created_jobs: List[str] = field(default_factory=list)
+    loaded_job: Optional[str] = None  # the stored analysis load_existing_analysis put on the map
     last_launch: Optional[Dict[str, Any]] = None
-    last_query: Optional[Any] = None  # DataAgentResult of the last successful query
+    last_query: Optional[Any] = None  # DataAgentResult or CatalogResult of the last successful query
     trace: List[ToolInvocation] = field(default_factory=list)
     # Error text of the first job-creating call rejected for a reason only the
     # user can resolve. Once set, job-creating calls are refused for the rest
@@ -543,7 +617,7 @@ class _RequestContext:
 @dataclass
 class AgentResult:
     text: str
-    job_id: Optional[str] = None
+    job_id: Optional[str] = None  # the job to show: the one created, else the one loaded
     bbox: Optional[List[float]] = None
     tool_calls: List[ToolInvocation] = field(default_factory=list)
     model: Optional[str] = None
@@ -551,6 +625,7 @@ class AgentResult:
     query: Optional[Dict[str, Any]] = None  # executed SQL + rows, for the client
     skills_loaded: List[str] = field(default_factory=list)
     spoken_text: Optional[str] = None  # response_mode "voice": the reply prepared for speech
+    created_jobs: List[str] = field(default_factory=list)  # jobs this request created (not in the API)
 
     @property
     def tool_trace(self) -> List[Dict[str, Any]]:
@@ -580,11 +655,12 @@ class ToolOutcome:
 
 class ToolExecutor:
     """
-    The five tools without a model: validation, geocoding, job creation,
-    session context and the data agent, plus the two read-only skill tools.
-    ``Agent`` adds the model loop on top; the MCP endpoint
-    (eo_brain/mcp/server.py) calls ``call_tool`` directly for the five, so a
-    client that brings its own model goes through the same code.
+    The seven action tools without a model: validation, geocoding, job
+    creation, session context, the data agent and the analytics catalog
+    (toolbox_client), plus the two read-only skill tools. ``Agent`` adds the
+    model loop on top; the MCP endpoint (eo_brain/mcp/server.py) calls
+    ``call_tool`` directly for the seven, so a client that brings its own
+    model goes through the same code.
     """
 
     def __init__(
@@ -596,6 +672,7 @@ class ToolExecutor:
         clock: Callable[[], datetime] = utc_now,
         data_agent: Any = None,
         skills: Optional[SkillRegistry] = None,
+        catalog: Any = None,
     ):
         self.job_repo = job_repo
         self.geocode = geocode
@@ -603,12 +680,15 @@ class ToolExecutor:
         self.clock = clock
         self.data_agent = data_agent
         self.skills = skills if skills is not None else default_registry()
+        self.catalog = catalog  # AnalyticsCatalog, or None when stored results cannot be read
         self._dispatch: Dict[str, Callable[..., Dict[str, Any]]] = {
             "launch_analysis": self._launch_analysis,
             "get_job_status": self._get_job_status,
             "list_capabilities": self._list_capabilities,
             "rerun_with_different_algorithm": self._rerun_with_different_algorithm,
             "query_database": self._query_database,
+            "run_catalog_query": self._run_catalog_query,
+            "load_existing_analysis": self._load_existing_analysis,
             "load_skill": self._load_skill,
             "read_skill_reference": self._read_skill_reference,
         }
@@ -926,6 +1006,135 @@ class ToolExecutor:
             ctx.last_query = result
         return result.to_tool_response()
 
+    # -- Stored analyses: the analytics catalog (mcp-toolbox/tools.yaml) --
+
+    def _session_job(self, ctx: _RequestContext) -> Optional[str]:
+        if not ctx.session_id:
+            return None
+        return self.sessions.get_or_create(ctx.session_id).get_context("last_job_id")
+
+    def _run_catalog_query(self, ctx: _RequestContext, query: str = "", **args: Any) -> Dict[str, Any]:
+        """One fixed query of the catalog: Toolbox when it is up, else the in-process executor."""
+        if self.catalog is None:
+            return {"error": "Stored results cannot be queried on this server."}
+        try:
+            tool = self.catalog.tool(query)
+        except CatalogError as e:
+            return {"error": str(e)}
+        args = {k: v.strip() if isinstance(v, str) and k.startswith("analysis_id") else v
+                for k, v in args.items()}
+        if "analysis_id" in tool.param_names and not args.get("analysis_id"):
+            job_id = self._session_job(ctx)
+            if not job_id:
+                return {"error": (
+                    "No analysis in this conversation: pass analysis_id, or find it first with "
+                    "the query list_recent_analyses."
+                )}
+            args["analysis_id"] = job_id
+        try:
+            result = self.catalog.run(tool.name, args)
+        except (CatalogError, CatalogUnavailable) as e:
+            return {"error": str(e)}
+        except (ToolboxToolError, QueryError) as e:
+            return {"status": "failed", "query": tool.name, "error": str(e)}
+        ctx.last_query = result
+        return result.to_tool_response()
+
+    def _find_stored_analysis(self, location: str, algorithm: Optional[str]) -> Tuple[Optional[str], str]:
+        """
+        The latest completed analysis whose stored place name contains
+        ``location``: (analysis id or None, the source that answered).
+        """
+        if self.catalog is not None:
+            try:
+                found = self.catalog.run("list_recent_analyses", {
+                    "algorithm": algorithm or "", "location_pattern": location,
+                    "status": "completed", "limit_rows": 1,
+                })
+            except (CatalogError, CatalogUnavailable, ToolboxToolError, QueryError) as e:
+                logger.warning(f"Catalog lookup failed, using the job table: {e}")
+            else:
+                if not found.rows:
+                    return None, found.source
+                return str(found.rows[0][found.columns.index("analysis_id")]), found.source
+        needle = location.casefold()
+        for job in self.job_repo.list_recent(limit=_MAX_STORED_SCAN):
+            name = str((job.params or {}).get("geocoded_name") or "")
+            if (job.status == "completed" and needle in name.casefold()
+                    and (algorithm is None or job.algorithm == algorithm)):
+                return str(job.id), "native"
+        return None, "native"
+
+    def _load_existing_analysis(
+        self, ctx: _RequestContext, analysis_id: str = "", location: str = "", algorithm: str = ""
+    ) -> Dict[str, Any]:
+        """Put a stored analysis on the map and make it the analysis of this conversation."""
+        source = "native"
+        analysis_id = str(analysis_id or "").strip()
+        if not analysis_id:
+            place = str(location or "").strip()
+            if not place:
+                return {"error": "Give the analysis_id, or the place of the analysis to load."}
+            algo = None
+            if str(algorithm or "").strip():
+                try:
+                    algo = resolve_algorithm(str(algorithm))
+                except ValidationError as e:
+                    return {"error": str(e)}
+            found, source = self._find_stored_analysis(place, algo)
+            if not found:
+                kind = f"{algo} " if algo else ""
+                return {"error": (
+                    f"No completed {kind}analysis whose place name contains '{place}' is stored. "
+                    "Stored place names are the geocoder's, often in the local language: list the "
+                    "stored analyses with the query list_recent_analyses, or launch a new analysis "
+                    "if the user asks for one."
+                ), "source": source}
+            analysis_id = found
+        try:
+            uid = UUID(analysis_id)
+        except ValueError:
+            return {"error": f"Invalid analysis ID: {analysis_id}"}
+        try:
+            job = self.job_repo.get(uid)
+        except Exception as e:
+            return {"error": f"Database error: {e}"}
+        if not job:
+            return {"error": f"Analysis {analysis_id} not found."}
+        if job.status == "failed":
+            return {"error": f"Analysis {job.id} failed: {job.message or 'no reason was recorded'}.",
+                    "source": source}
+
+        params = job.params or {}
+        name = params.get("geocoded_name") or f"the area of analysis {str(job.id)[:8]}"
+        bbox = [float(v) for v in job.bbox] if job.bbox else None
+        if ctx.session_id:
+            try:
+                self.sessions.get_or_create(ctx.session_id).set_context(
+                    last_bbox=bbox, last_location=name, last_algorithm=job.algorithm,
+                    last_job_id=str(job.id), pending_place=None,
+                )
+            except Exception:
+                logger.warning("Could not store session context", exc_info=True)
+        ctx.loaded_job = str(job.id)
+
+        completed = job.status == "completed" and bool(job.result)
+        result = job.result or {}
+        return {
+            "job_id": str(job.id), "status": job.status, "algorithm": job.algorithm,
+            "location": params.get("geocoded_name"),
+            "time_window": _window(job.start_date, job.end_date), "bbox": bbox,
+            "tile_url": result.get("tile_url") if completed else None,
+            "vector_url": result.get("vector_url") if completed else None,
+            "coverage": _coverage_facts(result.get("coverage")) if completed else None,
+            "source": source,
+            "note": (
+                "Loaded: the map shows this analysis, and follow-up questions are about it."
+                if completed else
+                "Not finished yet: the map shows it once it completes (get_job_status for progress)."
+            ),
+        }
+
     # -- Skills (read-only) --
 
     def _load_skill(self, ctx: _RequestContext, name: str) -> Dict[str, Any]:
@@ -1026,11 +1235,12 @@ class Agent(ToolExecutor):
         tools: Sequence[ToolSpec] = tuple(AGENT_TOOL_SPECS),
         data_agent: Any = None,
         skills: Optional[SkillRegistry] = None,
+        catalog: Any = None,
     ):
         if not models:
             raise ValueError("At least one model id is required")
         super().__init__(job_repo=job_repo, geocode=geocode, sessions=sessions, clock=clock,
-                         data_agent=data_agent, skills=skills)
+                         data_agent=data_agent, skills=skills, catalog=catalog)
         self.provider = provider
         self.models = list(models)
         self.sleep = sleep
@@ -1199,12 +1409,12 @@ class Agent(ToolExecutor):
             return AgentResult(text=_UNAVAILABLE_TEXT, tool_calls=ctx.trace, error=str(e),
                                skills_loaded=list(ctx.skills_loaded))
 
-        job_id = ctx.created_jobs[-1] if ctx.created_jobs else None
-        if job_id:
+        job_id = ctx.created_jobs[-1] if ctx.created_jobs else ctx.loaded_job
+        if ctx.created_jobs:
             logger.info(f"Job created via tool call: {job_id}")
 
         reply_text = re.sub(r"\s*\[JOB_CREATED:[^\]]*\]", "", reply_text).strip()
-        if job_id and ctx.last_launch is not None:
+        if ctx.created_jobs and ctx.last_launch is not None:
             reply_text = _with_period(reply_text, ctx.last_launch)
 
         # Pass bbox back so frontend can fly to the analysis area
@@ -1222,6 +1432,7 @@ class Agent(ToolExecutor):
         return AgentResult(
             text=reply_text, job_id=job_id, bbox=bbox, tool_calls=ctx.trace, model=model,
             query=query, skills_loaded=list(ctx.skills_loaded), spoken_text=spoken,
+            created_jobs=list(ctx.created_jobs),
         )
 
     def chat(self, message: str, session_id: str, *, response_mode: str = "text") -> Dict[str, Any]:
@@ -1235,16 +1446,42 @@ _default_tools: Optional[ToolExecutor] = None
 _default_lock = threading.Lock()
 
 
-def _data_agent_from_env(provider: LLMProvider, models: Sequence[str]) -> Any:
-    """The data agent on its own connection (AGENT_DATABASE_URL), or None when that is unset."""
+def _agent_executor_from_env() -> Any:
+    """The read-only connection as agent_reader (AGENT_DATABASE_URL), or None when that is unset."""
     agent_db_url = os.environ.get("AGENT_DATABASE_URL", "").strip()
     if not agent_db_url:
         logger.warning("AGENT_DATABASE_URL not set. query_database will be unavailable.")
         return None
-    from eo_brain.agent.data_agent import DataAgent
     from eo_brain.agent.sql_exec import ReadOnlyExecutor
 
-    return DataAgent(provider, models=list(models), executor=ReadOnlyExecutor(agent_db_url))
+    return ReadOnlyExecutor(agent_db_url)
+
+
+def _data_agent_from_env(provider: LLMProvider, models: Sequence[str], executor: Any) -> Any:
+    """The data agent on the read-only connection, or None without one."""
+    if executor is None:
+        return None
+    from eo_brain.agent.data_agent import DataAgent
+
+    return DataAgent(provider, models=list(models), executor=executor)
+
+
+def _catalog_from_env(executor: Any) -> Any:
+    """The analytics catalog: MCP Toolbox (MCP_TOOLBOX_URL), else ``executor``; None without both."""
+    from eo_brain.agent.toolbox_client import catalog_from_env
+
+    catalog = catalog_from_env(executor)
+    if catalog is None:
+        logger.warning("Neither MCP_TOOLBOX_URL nor AGENT_DATABASE_URL is set. "
+                       "run_catalog_query will be unavailable.")
+    return catalog
+
+
+def _describe(data_agent: Any, catalog: Any) -> str:
+    toolbox = getattr(catalog, "toolbox", None)
+    where = "off" if catalog is None else ("toolbox+local" if toolbox and catalog.executor else
+                                           "toolbox" if toolbox else "local")
+    return f"data_agent={'on' if data_agent else 'off'}, catalog={where}"
 
 
 def get_default_agent() -> Optional[Agent]:
@@ -1261,35 +1498,40 @@ def get_default_agent() -> Optional[Agent]:
 
             models = model_chain_from_env()
             provider = GeminiProvider()
-            data_agent = _data_agent_from_env(provider, models)
-            _default_agent = Agent(provider, models=models, job_repo=job_repo, data_agent=data_agent)
-            logger.info(
-                f"Agent initialised (provider=gemini, models={models}, "
-                f"data_agent={'on' if data_agent else 'off'})"
-            )
+            executor = _agent_executor_from_env()
+            data_agent = _data_agent_from_env(provider, models, executor)
+            catalog = _catalog_from_env(executor)
+            _default_agent = Agent(provider, models=models, job_repo=job_repo, data_agent=data_agent,
+                                   catalog=catalog)
+            logger.info(f"Agent initialised (provider=gemini, models={models}, "
+                        f"{_describe(data_agent, catalog)})")
         return _default_agent
 
 
 def get_default_tools() -> ToolExecutor:
     """
     The tools for a client that brings its own model (the MCP endpoint). They
-    need no API key; only query_database does, for its data agent. Sessions
-    are a store of their own, apart from the chat's.
+    need no API key; only query_database does, for its data agent (the
+    catalog queries need none). Sessions are a store of their own, apart
+    from the chat's.
     """
     global _default_tools
     with _default_lock:
         if _default_tools is None:
             from eo_brain.db.database import job_repo
 
+            executor = _agent_executor_from_env()
             data_agent = None
             if os.environ.get("GEMINI_API_KEY"):
                 from eo_brain.agent.providers.gemini import GeminiProvider, model_chain_from_env
 
-                data_agent = _data_agent_from_env(GeminiProvider(), model_chain_from_env())
+                data_agent = _data_agent_from_env(GeminiProvider(), model_chain_from_env(), executor)
             else:
                 logger.warning("GEMINI_API_KEY not set. query_database (its data agent) will be unavailable.")
-            _default_tools = ToolExecutor(job_repo=job_repo, sessions=SessionStore(), data_agent=data_agent)
-            logger.info(f"Tool executor initialised (data_agent={'on' if data_agent else 'off'})")
+            catalog = _catalog_from_env(executor)
+            _default_tools = ToolExecutor(job_repo=job_repo, sessions=SessionStore(), data_agent=data_agent,
+                                          catalog=catalog)
+            logger.info(f"Tool executor initialised ({_describe(data_agent, catalog)})")
         return _default_tools
 
 

@@ -1,0 +1,5 @@
+# Optional: the Google ADK blueprint in enterprise/adk_agent. Not needed by the
+# api, the tests or CI (requirements.txt and requirements-ci.txt leave it out).
+# Checked with Python 3.11: google-adk 2.17.1 with these extras installs
+# toolbox-adk 1.4.1, toolbox-core 1.4.1 and mcp 2.4.0.
+google-adk[toolbox,mcp]==2.17.1

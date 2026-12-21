@@ -880,3 +880,88 @@ cases:
         algorithm: {equals: flood}
         location: {matches: [venezia]}
     scripted: {calls: [{tool: launch_analysis, args: {location: "Venezia", algorithm: "flood"}}]}
+
+  # ------------------------------------------------ the analytics catalog and stored analyses
+  # run_catalog_query runs one of eight fixed queries (mcp-toolbox/tools.yaml). In this suite
+  # the real catalog checks the arguments and every query answers with no rows; without an
+  # analysis_id it runs on the analysis of the conversation (the job of the setup turn).
+  - id: it-catalog-dense-green-current-analysis
+    lang: it
+    tags: [catalog, routing, query, distribution, skills]
+    setup:
+      - input: "ndvi firenze"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Firenze", algorithm: "ndvi"}}]}
+    input: "Quanta vegetazione densa c'è in questa analisi?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      skills_loaded: [eo-postgis-analytics]
+      args:
+        query: {equals: get_index_area_above_threshold}
+        threshold: {range: [0.65, 0.65]}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted:
+      turns:
+        - calls: [{tool: load_skill, args: {name: eo-postgis-analytics}}]
+        - calls: [{tool: run_catalog_query, args: {query: get_index_area_above_threshold, threshold: 0.65}}]
+
+  - id: en-catalog-mapped-zones-current-flood
+    lang: en
+    tags: [catalog, routing, query, zones]
+    setup:
+      - input: "flood analysis for Pisa"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Pisa", algorithm: "flood"}}]}
+    input: "How many zones were mapped in this one?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: get_mapped_zones_summary}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted: {calls: [{tool: run_catalog_query, args: {query: get_mapped_zones_summary}}]}
+
+  - id: en-catalog-compare-two-ids
+    lang: en
+    tags: [catalog, routing, query, compare]
+    input: "Compare analysis 00000000-0000-4000-a000-000000000007 with 00000000-0000-4000-a000-000000000008"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: compare_analyses_in_area}
+        analysis_id_a: {equals: "00000000-0000-4000-a000-000000000007"}
+        analysis_id_b: {equals: "00000000-0000-4000-a000-000000000008"}
+    scripted:
+      calls:
+        - tool: run_catalog_query
+          args: {query: compare_analyses_in_area, analysis_id_a: "00000000-0000-4000-a000-000000000007", analysis_id_b: "00000000-0000-4000-a000-000000000008"}
+
+  # load_existing_analysis puts a stored analysis on the map; it never creates a job. Here no
+  # analysis is stored, so the call finds none: only the routing and the arguments are scored.
+  - id: en-load-existing-flood-valencia
+    lang: en
+    tags: [catalog, routing, load]
+    input: "Show me my last flood analysis of Valencia on the map"
+    expect:
+      type: tool_call
+      tool: load_existing_analysis
+      job_created: false
+      args:
+        location: {matches: [valencia]}
+        algorithm: {equals: flood}
+    scripted: {calls: [{tool: load_existing_analysis, args: {location: "Valencia", algorithm: "flood"}}]}
+
+  - id: it-load-existing-by-id
+    lang: it
+    tags: [catalog, routing, load]
+    input: "Apri l'analisi 00000000-0000-4000-a000-000000000003"
+    expect:
+      type: tool_call
+      tool: load_existing_analysis
+      job_created: false
+      args:
+        analysis_id: {equals: "00000000-0000-4000-a000-000000000003"}
+    scripted: {calls: [{tool: load_existing_analysis, args: {analysis_id: "00000000-0000-4000-a000-000000000003"}}]}

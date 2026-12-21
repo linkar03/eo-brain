@@ -1,5 +1,5 @@
 """
-eo_brain.mcp - The MCP endpoint: the orchestrator's five tools for an
+eo_brain.mcp - The MCP endpoint: the orchestrator's seven tools for an
 external agent (Claude Code, Codex) over the Model Context Protocol,
 written by hand on JSON-RPC 2.0 and Streamable HTTP.
 

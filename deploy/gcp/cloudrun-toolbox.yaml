@@ -1,0 +1,78 @@
+# Cloud Run service: MCP Toolbox for Databases with the analytics catalog
+# (deploy/gcp/tools.cloudsql.yaml), reachable only from inside the VPC.
+#
+# - Ingress internal: only requests that reach it through the VPC network
+#   (the api service below sends all its egress through the VPC).
+# - IAM: no allUsers binding; the api's service account holds
+#   roles/run.invoker on this service and sends a Google ID token
+#   (MCP_TOOLBOX_AUTH=id_token).
+# - Identity: a dedicated service account with roles/cloudsql.client,
+#   roles/cloudsql.instanceUser and roles/secretmanager.secretAccessor on
+#   the catalog secret. It is also the Cloud SQL IAM database user.
+# - Cloud SQL over its private IP: Direct VPC egress, private ranges only.
+#
+# Placeholders are ${NAME}: fill them in with envsubst (see
+# docs/mcp-and-enterprise-gcp.md), then
+#   gcloud run services replace toolbox.yaml --region ${REGION}
+# Not deployed as part of this repository's tests.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: eo-brain-toolbox
+  labels:
+    app: eo-brain
+    component: toolbox
+  annotations:
+    run.googleapis.com/ingress: internal
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "3"
+        run.googleapis.com/network-interfaces: '[{"network":"${VPC_NETWORK}","subnetwork":"${VPC_SUBNET}"}]'
+        run.googleapis.com/vpc-access-egress: private-ranges-only
+    spec:
+      serviceAccountName: eo-brain-toolbox@${PROJECT_ID}.iam.gserviceaccount.com
+      containerConcurrency: 40
+      timeoutSeconds: 30
+      containers:
+        - image: us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:1.21.0
+          args:
+            - --config=/secrets/toolbox/tools.yaml
+            - --address=0.0.0.0
+            - --port=8080
+            - --allowed-hosts=${TOOLBOX_HOST}
+            - --disable-reload
+            - --disable-version-check
+            - --logging-format=JSON
+          ports:
+            - name: http1
+              containerPort: 8080
+          env:
+            - name: GCP_PROJECT
+              value: ${PROJECT_ID}
+            - name: CLOUD_SQL_REGION
+              value: ${REGION}
+            - name: CLOUD_SQL_INSTANCE
+              value: ${CLOUD_SQL_INSTANCE}
+            - name: AGENT_DB_NAME
+              value: eo_brain
+            - name: AGENT_DB_IAM_USER
+              value: eo-brain-toolbox@${PROJECT_ID}.iam
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            # A directory of its own: a mount hides what the image has there.
+            - name: catalog
+              mountPath: /secrets/toolbox
+              readOnly: true
+      volumes:
+        - name: catalog
+          secret:
+            secretName: eo-brain-toolbox-catalog
+            items:
+              - key: latest
+                path: tools.yaml

@@ -51,9 +51,43 @@ services:
       # Data agent: separate least-privilege connection (role agent_reader, SELECT on
       # schema "agent" only, read-only transactions). Unset = query_database disabled.
       - AGENT_DATABASE_URL=postgresql://agent_reader:${AGENT_DB_PASSWORD:-agent_reader_dev}@db:5432/eo_brain
+      # Analytics catalog (run_catalog_query): served by the toolbox service below. When
+      # it does not answer, the api runs the same queries itself on AGENT_DATABASE_URL.
+      - MCP_TOOLBOX_URL=http://toolbox:5000
     volumes:
       - ./backend/eo_brain:/app/eo_brain
+      # The catalog the toolbox service serves, for the in-process fallback.
+      - ./mcp-toolbox/tools.yaml:/app/mcp-toolbox/tools.yaml:ro
       - eo_brain_output:/app/output
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # MCP Toolbox for Databases: the eight read-only queries of mcp-toolbox/tools.yaml over
+  # MCP (http://127.0.0.1:5000/mcp), connected to PostGIS only as agent_reader.
+  toolbox:
+    image: ${MCP_TOOLBOX_IMAGE:-us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:1.21.0}
+    container_name: eo-brain-toolbox
+    # The image listens on 127.0.0.1 by default: --address 0.0.0.0 makes it reachable
+    # from the api container; the published port stays on the host's loopback.
+    command:
+      - --config=/app/tools.yaml
+      - --address=0.0.0.0
+      - --port=5000
+      - --allowed-hosts=toolbox,localhost,127.0.0.1
+      - --allowed-origins=http://localhost:5000,http://127.0.0.1:5000
+      - --disable-version-check
+    environment:
+      AGENT_DB_HOST: db
+      AGENT_DB_PORT: "5432"
+      AGENT_DB_NAME: eo_brain
+      AGENT_DB_USER: agent_reader
+      AGENT_DB_PASSWORD: ${AGENT_DB_PASSWORD:-agent_reader_dev}
+    ports:
+      - "127.0.0.1:${MCP_TOOLBOX_PORT:-5000}:5000"
+    volumes:
+      - ./mcp-toolbox/tools.yaml:/app/tools.yaml:ro
     depends_on:
       db:
         condition: service_healthy

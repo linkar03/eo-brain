@@ -25,7 +25,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +199,12 @@ class ReadOnlyExecutor:
         conn.set_session(readonly=True, autocommit=False)
         return conn
 
-    def execute(self, sql: str) -> QueryResult:
+    def execute(self, sql: str, params: Optional[Mapping[str, Any]] = None) -> QueryResult:
+        """
+        Run one statement. ``params``: values for ``%(name)s`` placeholders,
+        bound by the driver (the analytics catalog's statements); the data
+        agent's gate-approved SQL has none.
+        """
         import psycopg2
         from psycopg2 import errors as pg_errors
 
@@ -209,7 +214,7 @@ class ReadOnlyExecutor:
             raise QueryError(f"database unavailable: {str(e).strip().splitlines()[0]}") from None
         try:
             with conn.cursor() as cur:
-                cur.execute(sql)
+                cur.execute(sql, params)
                 if cur.description is None:
                     raise QueryError("statement returned no rows")
                 description = tuple(cur.description)  # captured before any other query

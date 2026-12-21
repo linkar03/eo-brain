@@ -1,0 +1,91 @@
+# Cloud Run service: the EO Brain api (chat, analyses, tiles, /mcp), built
+# from the repository's Dockerfile and pushed to Artifact Registry.
+#
+# - Ingress internal-and-cloud-load-balancing: the api has no user
+#   authentication of its own, so it is published only behind an external
+#   Application Load Balancer with Identity-Aware Proxy (or another
+#   authenticating front), never with allUsers as invoker.
+# - Identity: a dedicated service account with
+#   roles/secretmanager.secretAccessor on the three secrets below and
+#   roles/run.invoker on the toolbox service.
+# - Egress: all traffic through the VPC (Direct VPC egress), so that calls
+#   to the internal toolbox service count as internal; the subnet needs
+#   Private Google Access, and Cloud NAT for the STAC catalog, the
+#   geocoder and the Gemini API.
+# - Databases: DATABASE_URL (the app's role, jobs and results) and
+#   AGENT_DATABASE_URL (agent_reader: query_database and the in-process
+#   fallback of the catalog) point at the Cloud SQL private IP.
+# - Analyses run in background threads that write their rasters to the
+#   instance's local disk: one instance, CPU always allocated. Shared
+#   storage for the outputs is not implemented (see the docs).
+#
+# Placeholders are ${NAME}: fill them in with envsubst (see
+# docs/mcp-and-enterprise-gcp.md), then
+#   gcloud run services replace api.yaml --region ${REGION}
+# Not deployed as part of this repository's tests.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: eo-brain-api
+  labels:
+    app: eo-brain
+    component: api
+  annotations:
+    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/network-interfaces: '[{"network":"${VPC_NETWORK}","subnetwork":"${VPC_SUBNET}"}]'
+        run.googleapis.com/vpc-access-egress: all-traffic
+    spec:
+      serviceAccountName: eo-brain-api@${PROJECT_ID}.iam.gserviceaccount.com
+      containerConcurrency: 20
+      timeoutSeconds: 300
+      containers:
+        - image: ${REGION}-docker.pkg.dev/${PROJECT_ID}/eo-brain/api:${API_IMAGE_TAG}
+          # The image's default command runs the development server (reload on).
+          command: ["uvicorn"]
+          args: ["eo_brain.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+          ports:
+            - name: http1
+              containerPort: 8000
+          env:
+            - name: STAC_PROVIDER
+              value: element84-s2
+            - name: OUTPUT_DIR
+              value: /app/output
+            - name: API_BASE_URL
+              value: ${PUBLIC_API_URL}
+            - name: WEB_APP_URL
+              value: ${PUBLIC_WEB_URL}
+            - name: MCP_TOOLBOX_URL
+              value: ${TOOLBOX_URL}
+            - name: MCP_TOOLBOX_TOOLSET
+              value: eo-readonly-analytics
+            - name: MCP_TOOLBOX_AUTH
+              value: id_token
+            - name: GEMINI_MODEL
+              value: ${GEMINI_MODEL}
+            - name: GEMINI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: eo-brain-gemini-api-key
+                  key: latest
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eo-brain-database-url
+                  key: latest
+            - name: AGENT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: eo-brain-agent-database-url
+                  key: latest
+          resources:
+            limits:
+              cpu: "2"
+              memory: 4Gi

@@ -36,6 +36,13 @@ Scoring rules (kept deliberately simple and documented in the README):
   in the scored turn or in a setup turn) is outcome "error": it is neither a
   pass nor a fail, and it is left out of every rate below. Cases skipped
   after the run stopped are outcome "not_run". See evals/provider_guard.py.
+* ``job_created`` counts jobs the turn created. A stored analysis that
+  ``load_existing_analysis`` put on the map is not a created job.
+* ``run_catalog_query``: the arguments as passed, with ``analysis_id`` the
+  one the query ran on (the conversation's analysis when the call omits it).
+  ``load_existing_analysis``: ``location`` and ``analysis_id`` as passed,
+  ``algorithm`` resolved, ``loaded`` the analysis it put on the map (None
+  when it found none).
 """
 
 from __future__ import annotations
@@ -137,6 +144,14 @@ def effective_args(call) -> Dict[str, Any]:
         eff["job_id"] = str(args.get("job_id", "")).strip().lower()
     if call.name == "query_database":
         eff["question"] = args.get("question")
+    if call.name == "run_catalog_query":
+        eff.update(args)
+        eff["analysis_id"] = (result.get("params") or {}).get("analysis_id", args.get("analysis_id"))
+    if call.name == "load_existing_analysis":
+        eff["location"] = args.get("location")
+        eff["analysis_id"] = args.get("analysis_id")
+        eff["algorithm"] = _resolved_algorithm(args.get("algorithm"))
+        eff["loaded"] = result.get("job_id") if "error" not in result else None
     return eff
 
 
@@ -231,7 +246,9 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
     calls = list(agent_result.tool_calls)
     called = [c.name for c in calls]
     actions = [c for c in calls if c.name not in SKILL_TOOLS]
-    job_created = agent_result.job_id is not None
+    # A job-creating tool that returned its job (a stored analysis loaded on the map is not one).
+    job_created = any(c.name in JOB_TOOLS and (c.result or {}).get("job_id") and "error" not in (c.result or {})
+                      for c in calls)
     errors = [str(c.result.get("error")) for c in calls if c.result and c.result.get("error")]
     log = call_log(calls)
     loaded = list(getattr(agent_result, "skills_loaded", []))

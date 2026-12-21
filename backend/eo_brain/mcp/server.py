@@ -1,7 +1,7 @@
 """
 eo_brain/mcp/server.py - The MCP protocol, written by hand.
 
-The five tools of the chat orchestrator (eo_brain/agent/brain.py), served to
+The seven tools of the chat orchestrator (eo_brain/agent/brain.py), served to
 an external agent over the Model Context Protocol: JSON-RPC 2.0 on the
 Streamable HTTP transport, with no MCP library. A client that brings its
 own model calls the tools through ``ToolExecutor.call_tool``, the code the
@@ -100,6 +100,7 @@ _SPECS = {spec.name: spec for spec in TOOL_SPECS}
 _NAMED_METHODS = {"tools/call": "name", "resources/read": "uri"}
 # Tools that use no conversation state: no conversation_id in or out.
 _STATELESS_TOOLS = frozenset({"list_capabilities"})
+_QUERY_TOOLS = frozenset({"query_database", "run_catalog_query"})
 
 
 # -- Instructions (shared rules of the orchestrator and its skills) --
@@ -134,8 +135,10 @@ def instructions(*, modern: bool, ttl_sec: float = _SESSION_TTL_SEC,
         "rerun_with_different_algorithm only queue a job: call get_job_status with its job_id "
         "until the status is completed or failed (the launch result gives the estimated time), "
         "then answer from that result. view_url opens the job on the map of the EO Brain web "
-        "app: give it to the user. query_database answers questions about stored analyses: pass "
-        "the user's question in words, never SQL.",
+        "app: give it to the user. Stored analyses: run_catalog_query runs one of eight fixed "
+        "queries (prefer it when one fits); query_database answers any other question: pass the "
+        "user's question in words, never SQL. load_existing_analysis makes a stored analysis the "
+        "one of the conversation and gives its view_url.",
     ]
     if modern:
         lines.append(
@@ -470,7 +473,10 @@ class McpServer:
                                            max_entries=max_conversations, clock=clock)
         job_limit = RateLimit(job_calls_per_window, rate_window_sec, clock)
         self._limits = {name: job_limit for name in JOB_TOOLS}
-        self._limits["query_database"] = RateLimit(query_calls_per_window, rate_window_sec, clock)
+        # One budget for the database questions, whichever tool asks them.
+        query_limit = RateLimit(query_calls_per_window, rate_window_sec, clock)
+        for name in ("query_database", "run_catalog_query"):
+            self._limits[name] = query_limit
         self.skills = tools.skills
         self.resources = resource_definitions(self.skills)
         self.modern_instructions = instructions(modern=True, ttl_sec=conversation_ttl_sec, registry=self.skills)
@@ -793,7 +799,7 @@ class McpServer:
                     conv: Optional[Conversation]) -> _Reply:
         # A rejection or failure is a tool result the model can act on, not a
         # protocol error. A job that failed is a successful status query.
-        is_error = "error" in result or (name == "query_database" and result.get("status") != "ok")
+        is_error = "error" in result or (name in _QUERY_TOOLS and result.get("status") != "ok")
         if not is_error and result.get("job_id"):
             result["view_url"] = f"{self.web_app_url}/?job={result['job_id']}"
         if conv is not None and name not in _STATELESS_TOOLS:

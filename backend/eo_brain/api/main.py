@@ -263,12 +263,19 @@ class ChatRequest(BaseModel):
 
 
 class QueryPayload(BaseModel):
-    """Read-only query run by the data agent: the executed SQL and its rows."""
+    """
+    A read-only query and its rows: SQL the data agent wrote, or a query of the
+    analytics catalog (``tool`` and ``params``; ``source`` says whether MCP
+    Toolbox or the in-process executor ran it).
+    """
     sql: str
     columns: List[str]
     rows: List[List[Any]]
     row_count: int
     truncated: bool
+    tool: Optional[str] = None
+    params: Optional[Dict[str, Any]] = None
+    source: Optional[str] = None
 
 
 class ChatResponse(BaseModel):

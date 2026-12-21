@@ -1,0 +1,361 @@
+# MCP Toolbox for Databases: the read-only analytics catalog of EO Brain.
+#
+# Eight parameterized statements over the curated views in schema "agent"
+# (backend/eo_brain/db/agent_views.sql). They run as the least-privilege role
+# agent_reader: SELECT on agent.* only, read-only transactions, 3 s statement
+# timeout (backend/eo_brain/db/agent_role.sql). No SQL is generated at run
+# time: a tool binds typed parameters ($1, $2, ...) into a fixed statement.
+# Questions outside these shapes go to the text-to-SQL data agent behind its
+# SQL gate (query_database).
+#
+# Rules every statement keeps (tests/test_toolbox_client.py checks them):
+# - geometry is never returned: footprint and geometry appear only inside
+#   ST_Intersects / ST_Intersection / ST_Area;
+# - every LIMIT is a parameter capped with LEAST(..., 100);
+# - an area that is not recorded comes back NULL, never 0;
+# - every tool is annotated read-only (Toolbox marks a tool destructive
+#   unless told otherwise).
+#
+# Format: the flat multi-document format of Toolbox 1.21.0 (kind / type).
+# Run: toolbox --config tools.yaml (see docker-compose.yml, service toolbox).
+# Cloud SQL copy with the same tools: deploy/gcp/tools.cloudsql.yaml.
+
+kind: source
+name: eo-postgis-ro
+type: postgres
+host: ${AGENT_DB_HOST}
+port: ${AGENT_DB_PORT:5432}
+database: ${AGENT_DB_NAME:eo_brain}
+user: ${AGENT_DB_USER:agent_reader}
+password: ${AGENT_DB_PASSWORD}
+---
+kind: tool
+name: list_recent_analyses
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  Most recent stored analyses, newest first, optionally filtered by analysis
+  type, place name (substring, case-insensitive) and status. Returns the
+  analysis_id, the place, the period and the coverage of each. Use it to find
+  the analysis a question is about.
+parameters:
+  - name: algorithm
+    type: string
+    description: "Analysis type: ndvi, ndwi, mndwi, flood or lisa. Empty = any."
+    default: ""
+  - name: location_pattern
+    type: string
+    description: "Part of the place name, e.g. 'Firenze'. Empty = any place."
+    default: ""
+  - name: status
+    type: string
+    description: "pending, processing, completed or failed. Empty = any status."
+    default: ""
+  - name: limit_rows
+    type: integer
+    description: "How many analyses, 1 to 100."
+    default: 10
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.algorithm_label, a.status,
+         a.location_name, a.window_start::date::text AS window_start,
+         a.window_end::date::text AS window_end, a.window_days,
+         a.created_at::text AS created_at, a.coverage_pct, a.low_coverage
+  FROM agent.analyses AS a
+  WHERE (NULLIF($1::text, '') IS NULL OR a.algorithm = lower($1::text))
+    AND (NULLIF($2::text, '') IS NULL OR a.location_name ILIKE '%' || $2::text || '%')
+    AND (NULLIF($3::text, '') IS NULL OR a.status = lower($3::text))
+  ORDER BY a.created_at DESC, a.analysis_id
+  LIMIT LEAST(GREATEST($4::integer, 1), 100)
+---
+kind: tool
+name: get_analysis_details
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  Everything stored about one analysis except its figures by class: status,
+  place, period, coverage and why the rest has no data, the scenes and
+  acquisition dates, index statistics (ndvi, ndwi, mndwi), the minimum zone
+  size and the patches left out (flood, lisa), and the bounding box.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.algorithm_label, a.status,
+         a.location_name, a.resolution_m, a.window_start::date::text AS window_start,
+         a.window_end::date::text AS window_end, a.window_days,
+         a.created_at::text AS created_at, a.completed_at::text AS completed_at,
+         a.status_message, a.coverage_pct, a.low_coverage, a.uncovered_masked_pct,
+         a.uncovered_no_data_pct, a.scenes_found, a.scenes_too_cloudy, a.scenes_checked,
+         a.scenes_with_clear_pixels, a.scenes_used, a.acquisition_days,
+         a.first_acquisition::text AS first_acquisition,
+         a.last_acquisition::text AS last_acquisition,
+         a.value_mean, a.value_min, a.value_max, a.min_zone_area_m2,
+         a.small_patches_left_out, a.small_patches_area_ha, a.zone_limit_reached,
+         a.footprint_area_ha, a.west, a.south, a.east, a.north
+  FROM agent.analyses AS a
+  WHERE a.analysis_id::text = lower($1::text)
+---
+kind: tool
+name: get_index_area_above_threshold
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  ndvi, ndwi and mndwi only: the area and the share of the covered area whose
+  index value is at least the threshold (resolved to 0.01). Defaults of the
+  app when the user names none: ndvi 0.65 for dense green vegetation, 0 for
+  water with ndwi or mndwi. area_ha is 0 when no pixel reaches the threshold
+  and NULL when the analysis has no recorded distribution.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+  - name: threshold
+    type: float
+    description: "Index value, -1 to 1."
+    minValue: -1
+    maxValue: 1
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.status, a.location_name,
+         round($2::numeric, 2)::double precision AS threshold,
+         count(d.analysis_id) > 0 AS distribution_recorded,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) THEN d.area_ha ELSE 0 END) AS area_ha,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) THEN d.area_km2 ELSE 0 END) AS area_km2,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) THEN d.pct_of_covered_area ELSE 0 END)
+           AS pct_of_covered_area,
+         a.coverage_pct, a.low_coverage
+  FROM agent.analyses AS a
+  LEFT JOIN agent.index_value_distribution AS d ON d.analysis_id = a.analysis_id
+  WHERE a.analysis_id::text = lower($1::text)
+  GROUP BY a.analysis_id, a.algorithm, a.status, a.location_name, a.coverage_pct, a.low_coverage
+---
+kind: tool
+name: get_index_area_in_range
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  ndvi, ndwi and mndwi only: the area and the share of the covered area whose
+  index value lies from value_from (inclusive) to value_to (exclusive), both
+  resolved to 0.01. area_ha is 0 when no pixel is in the range and NULL when
+  the analysis has no recorded distribution.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+  - name: value_from
+    type: float
+    description: "Lower edge, inclusive, -1 to 1."
+    minValue: -1
+    maxValue: 1
+  - name: value_to
+    type: float
+    description: "Upper edge, exclusive, -1 to 1."
+    minValue: -1
+    maxValue: 1
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.status, a.location_name,
+         round($2::numeric, 2)::double precision AS value_from,
+         round($3::numeric, 2)::double precision AS value_to,
+         count(d.analysis_id) > 0 AS distribution_recorded,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) AND d.value_to <= round($3::numeric, 2)
+                  THEN d.area_ha ELSE 0 END) AS area_ha,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) AND d.value_to <= round($3::numeric, 2)
+                  THEN d.area_km2 ELSE 0 END) AS area_km2,
+         sum(CASE WHEN d.analysis_id IS NULL THEN NULL
+                  WHEN d.value_from >= round($2::numeric, 2) AND d.value_to <= round($3::numeric, 2)
+                  THEN d.pct_of_covered_area ELSE 0 END) AS pct_of_covered_area,
+         a.coverage_pct, a.low_coverage
+  FROM agent.analyses AS a
+  LEFT JOIN agent.index_value_distribution AS d ON d.analysis_id = a.analysis_id
+  WHERE a.analysis_id::text = lower($1::text)
+  GROUP BY a.analysis_id, a.algorithm, a.status, a.location_name, a.coverage_pct, a.low_coverage
+---
+kind: tool
+name: get_severity_class_areas
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  flood and lisa only: the exact area and share of every severity class,
+  every pixel counted once, the patches too small to be zones included (so
+  more than the mapped zones cover). flood: severity 1 to 3 = water seen in
+  the period, permanent water included. lisa: severity 1 to 3 = anomalies, by
+  quadrant HL or LH. areas_recorded is false (and the areas NULL) for analyses
+  run before class areas were recorded.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.status, a.location_name,
+         s.analysis_id IS NOT NULL AS areas_recorded,
+         s.severity, s.severity_label, s.quadrant_label, s.vegetated,
+         s.area_ha AS area_ha_incl_small_patches,
+         s.pct_of_covered_area AS pct_of_covered_area_incl_small_patches,
+         s.pct_of_vegetated_area AS pct_of_vegetated_area_incl_small_patches,
+         a.coverage_pct, a.low_coverage
+  FROM agent.analyses AS a
+  LEFT JOIN agent.severity_areas AS s ON s.analysis_id = a.analysis_id
+  WHERE a.analysis_id::text = lower($1::text)
+  ORDER BY s.severity, s.quadrant_label NULLS FIRST, s.vegetated NULLS FIRST
+---
+kind: tool
+name: get_mapped_zones_summary
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  Completed flood and lisa analyses only: per severity, the number of mapped
+  zones and the area those zones cover, with the minimum zone size and the
+  number of smaller patches left out (the same on every row). Zones are a
+  count, not the area of the class: for areas use get_severity_class_areas.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id, a.algorithm, a.location_name,
+         sev.severity,
+         CASE sev.severity WHEN 1 THEN 'watch' WHEN 2 THEN 'suspect' WHEN 3 THEN 'alert' END
+           AS severity_label,
+         coalesce(m.feature_count, 0) AS mapped_zones,
+         coalesce(m.total_area_ha, 0) AS mapped_zones_area_ha,
+         a.min_zone_area_m2, a.small_patches_left_out, a.zone_limit_reached
+  FROM agent.analyses AS a
+  CROSS JOIN (VALUES (1), (2), (3)) AS sev(severity)
+  LEFT JOIN agent.analysis_severity_summary AS m
+         ON m.analysis_id = a.analysis_id AND m.severity = sev.severity
+  WHERE a.analysis_id::text = lower($1::text)
+    AND a.algorithm IN ('flood', 'lisa') AND a.status = 'completed'
+  ORDER BY sev.severity DESC
+---
+kind: tool
+name: get_top_alert_zones
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  The largest mapped zones of a flood or lisa analysis, optionally of one
+  severity (watch, suspect, alert): area, perimeter and centroid
+  (longitude, latitude). Never the zone outline.
+parameters:
+  - name: analysis_id
+    type: string
+    description: "The analysis UUID."
+  - name: severity_label
+    type: string
+    description: "watch, suspect or alert. Empty = every severity."
+    default: ""
+  - name: limit_rows
+    type: integer
+    description: "How many zones, 1 to 100."
+    default: 5
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT z.feature_id, z.analysis_id::text AS analysis_id, z.algorithm, z.severity,
+         z.severity_label, z.quadrant_label, z.area_ha, z.area_m2, z.perimeter_m,
+         z.centroid_lon, z.centroid_lat, z.location_name
+  FROM agent.alert_areas AS z
+  WHERE z.analysis_id::text = lower($1::text)
+    AND (NULLIF($2::text, '') IS NULL OR z.severity_label = lower($2::text))
+  ORDER BY z.area_m2 DESC, z.feature_id
+  LIMIT LEAST(GREATEST($3::integer, 1), 100)
+---
+kind: tool
+name: compare_analyses_in_area
+type: postgres-sql
+source: eo-postgis-ro
+description: >-
+  Two analyses side by side: whether their areas overlap and by how much,
+  their periods and coverage, the index mean (ndvi, ndwi, mndwi), and for
+  flood and lisa the class area of severity 1 to 3 (smaller patches included)
+  and the number of mapped zones. NULL where a figure is not recorded.
+parameters:
+  - name: analysis_id_a
+    type: string
+    description: "UUID of the first analysis."
+  - name: analysis_id_b
+    type: string
+    description: "UUID of the second analysis."
+annotations:
+  readOnlyHint: true
+  destructiveHint: false
+  idempotentHint: true
+  openWorldHint: false
+statement: |
+  SELECT a.analysis_id::text AS analysis_id_a, b.analysis_id::text AS analysis_id_b,
+         a.algorithm AS algorithm_a, b.algorithm AS algorithm_b,
+         a.status AS status_a, b.status AS status_b,
+         a.location_name AS location_a, b.location_name AS location_b,
+         a.window_start::date::text AS window_start_a, a.window_end::date::text AS window_end_a,
+         b.window_start::date::text AS window_start_b, b.window_end::date::text AS window_end_b,
+         ST_Intersects(a.footprint, b.footprint) AS areas_overlap,
+         ST_Area(ST_Intersection(a.footprint, b.footprint)::geography) / 1e4 AS overlap_area_ha,
+         a.coverage_pct AS coverage_pct_a, b.coverage_pct AS coverage_pct_b,
+         a.value_mean AS value_mean_a, b.value_mean AS value_mean_b,
+         (SELECT sum(s.area_ha) FROM agent.severity_areas AS s
+           WHERE s.analysis_id = a.analysis_id AND s.severity >= 1) AS class_area_ha_incl_small_patches_a,
+         (SELECT sum(s.area_ha) FROM agent.severity_areas AS s
+           WHERE s.analysis_id = b.analysis_id AND s.severity >= 1) AS class_area_ha_incl_small_patches_b,
+         CASE WHEN a.algorithm IN ('flood', 'lisa') AND a.status = 'completed' THEN
+           coalesce((SELECT sum(m.feature_count) FROM agent.analysis_severity_summary AS m
+                     WHERE m.analysis_id = a.analysis_id), 0)::integer END AS mapped_zones_a,
+         CASE WHEN b.algorithm IN ('flood', 'lisa') AND b.status = 'completed' THEN
+           coalesce((SELECT sum(m.feature_count) FROM agent.analysis_severity_summary AS m
+                     WHERE m.analysis_id = b.analysis_id), 0)::integer END AS mapped_zones_b
+  FROM agent.analyses AS a, agent.analyses AS b
+  WHERE a.analysis_id::text = lower($1::text) AND b.analysis_id::text = lower($2::text)
+---
+kind: toolset
+name: eo-readonly-analytics
+tools:
+  - list_recent_analyses
+  - get_analysis_details
+  - get_index_area_above_threshold
+  - get_index_area_in_range
+  - get_severity_class_areas
+  - get_mapped_zones_summary
+  - get_top_alert_zones
+  - compare_analyses_in_area
+---
+kind: toolset
+name: eo-diagnostics
+tools:
+  - list_recent_analyses
+  - get_analysis_details

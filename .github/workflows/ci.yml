@@ -30,6 +30,7 @@ jobs:
           tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py
           tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py
           tests/test_mcp_server.py tests/test_skills.py
+          tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py
       - name: Scripted tool-call eval (plumbing check, NOT model quality)
         run: python -m evals.run --provider scripted --suite tools
 
@@ -63,11 +64,11 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-ci.txt
       - run: pip install -r ../requirements-ci.txt
-      - name: DB-backed tests (role isolation, executor, data agent end to end, view value lists, value distribution, class areas and upgrade)
+      - name: DB-backed tests (role isolation, executor, data agent end to end, view value lists, value distribution, class areas and upgrade, analytics catalog)
         run: >-
           python -m pytest -q -m db
           tests/test_db_agent.py tests/test_sql_evals.py tests/test_db_view_values.py tests/test_db_index_distribution.py
-          tests/test_db_severity_areas.py
+          tests/test_db_severity_areas.py tests/test_db_toolbox_sql.py
       - name: Scripted SQL eval (plumbing + gate + role check, NOT model quality)
         run: python -m evals.run --provider scripted --suite sql
 
