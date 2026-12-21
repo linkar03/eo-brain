@@ -74,8 +74,9 @@ class ScriptedProvider:
 
 def relay_tool_results(model: str, messages: List[Message]) -> ModelTurn:
     """
-    Script step that answers like rule 3/6 of the system prompt asks a real
-    model to: relay the tool's own message or error text, nothing else.
+    Script step that answers like the "errors" and "after_launch" rules of the
+    system prompt (brain.CORE_RULES) ask a real model to: relay the tool's own
+    message or error text, nothing else.
     """
     last = messages[-1] if messages else None
     if not isinstance(last, ToolResults):

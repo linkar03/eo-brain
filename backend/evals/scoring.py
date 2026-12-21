@@ -3,7 +3,13 @@ evals/scoring.py - Turn one agent run into a scored case result.
 
 Scoring rules (kept deliberately simple and documented in the README):
 
-* The scored call is the FIRST tool call of the final turn.
+* The scored call is the FIRST action call of the final turn: the skill
+  tools (``load_skill``, ``read_skill_reference``) only read guidance, so a
+  skill loaded first does not take the place of the call that acts. The
+  skills read are recorded in ``skills_loaded`` (``name`` for instructions,
+  ``name/references/file.md`` for a reference). ``expect.skills_loaded``
+  (optional) lists skills that must have been read; an empty list means
+  that none may be.
 * ``algorithm`` is compared after the deterministic alias resolution
   (``validators.resolve_algorithm``), because aliases are accepted by design.
   If a job was created, the job's algorithm is used (this also covers
@@ -37,6 +43,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from eo_brain.agent.brain import SKILL_TOOLS
 from eo_brain.agent.validators import ValidationError, resolve_algorithm
 from evals.provider_guard import completeness
 from evals.stubs import contains_phrase
@@ -73,6 +80,8 @@ class CaseResult:
     provider_errors: List[Dict[str, Any]] = field(default_factory=list)
     calls: List[Dict[str, Any]] = field(default_factory=list)  # every call of the scored turn
     guard_blocked: int = 0        # job-creating calls refused by the needs-user guard
+    skills_loaded: List[str] = field(default_factory=list)  # skills read in the scored turn
+    skills_ok: Optional[bool] = None  # None when the case sets no expect.skills_loaded
 
     def __post_init__(self):
         if not self.outcome:
@@ -192,7 +201,18 @@ def errored_case(case: Dict[str, Any], agent_result, *, during: str = "") -> Cas
         reply_text=agent_result.text, note=during,
         called_tools=[c.name for c in agent_result.tool_calls],
         calls=call_log(agent_result.tool_calls),
+        skills_loaded=list(getattr(agent_result, "skills_loaded", [])),
     )
+
+
+def skills_check(expect: Dict[str, Any], loaded: List[str]) -> Optional[bool]:
+    """``expect.skills_loaded``: every listed skill was read; [] = no skill was read; absent = no rule."""
+    if "skills_loaded" not in expect:
+        return None
+    wanted = list(expect["skills_loaded"] or [])
+    if not wanted:
+        return not loaded
+    return all(name in loaded for name in wanted)
 
 
 def not_run_case(case: Dict[str, Any], reason: str) -> CaseResult:
@@ -210,9 +230,12 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
 
     calls = list(agent_result.tool_calls)
     called = [c.name for c in calls]
+    actions = [c for c in calls if c.name not in SKILL_TOOLS]
     job_created = agent_result.job_id is not None
     errors = [str(c.result.get("error")) for c in calls if c.result and c.result.get("error")]
     log = call_log(calls)
+    loaded = list(getattr(agent_result, "skills_loaded", []))
+    skills_ok = skills_check(expect, loaded)
 
     base = dict(
         id=case["id"],
@@ -227,6 +250,8 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
         model=agent_result.model,
         calls=log,
         guard_blocked=sum(1 for c in log if c["blocked"]),
+        skills_loaded=loaded,
+        skills_ok=skills_ok,
     )
 
     if kind == "refusal":
@@ -235,14 +260,15 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
             ok = ok and any(c.get("candidates") and c["needs_user"] and not c["blocked"] for c in log)
         return CaseResult(
             expected_tool=None, effective_args={}, arg_checks={},
-            tool_ok=None, args_ok=None, refused_ok=ok, passed=ok and not note, **base,
+            tool_ok=None, args_ok=None, refused_ok=ok,
+            passed=ok and skills_ok is not False and not note, **base,
         )
 
     tools = expected_tools(expect)
     if not tools:
         raise ValueError(f"Case {case['id']}: tool_call needs expect.tool or expect.tool_any_of")
     expected_tool = _expected_label(expect)
-    first = calls[0] if calls else None
+    first = actions[0] if actions else None
     tool_ok = first is not None and first.name in tools
     eff = effective_args(first) if first else {}
     checks = {
@@ -259,7 +285,7 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
     return CaseResult(
         expected_tool=expected_tool, effective_args=eff, arg_checks=checks,
         tool_ok=tool_ok, args_ok=args_ok, refused_ok=None,
-        passed=bool(tool_ok and args_ok and job_ok and not note), **base,
+        passed=bool(tool_ok and args_ok and job_ok and skills_ok is not False and not note), **base,
     )
 
 
@@ -273,6 +299,7 @@ def summarize(results: List[CaseResult]) -> Dict[str, Any]:
     tool_cases = [r for r in answered if r.kind == "tool_call"]
     refusal_cases = [r for r in answered if r.kind == "refusal"]
     routing_cases = [r for r in tool_cases if "routing" in r.tags]
+    skill_cases = [r for r in answered if r.skills_ok is not None]
     return {
         **completeness(results),
         "passed": sum(r.outcome == "pass" for r in results),
@@ -281,6 +308,8 @@ def summarize(results: List[CaseResult]) -> Dict[str, Any]:
         "argument_accuracy": _ratio(sum(bool(r.args_ok) for r in tool_cases), len(tool_cases)),
         "correct_refusal_rate": _ratio(sum(bool(r.refused_ok) for r in refusal_cases), len(refusal_cases)),
         "routing_accuracy": _ratio(sum(bool(r.tool_ok) for r in routing_cases), len(routing_cases)),
+        "skill_loading_accuracy": _ratio(sum(bool(r.skills_ok) for r in skill_cases), len(skill_cases)),
+        "cases_with_skills_loaded": sum(1 for r in answered if r.skills_loaded),
         "false_refusals": sum(
             1 for r in tool_cases if r.expected_tool in JOB_TOOLS and not r.job_created
         ),

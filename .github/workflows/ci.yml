@@ -29,7 +29,7 @@ jobs:
           tests/test_agent_brain.py tests/test_agent_gemini_provider.py tests/test_evals.py
           tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py
           tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py
-          tests/test_mcp_server.py
+          tests/test_mcp_server.py tests/test_skills.py
       - name: Scripted tool-call eval (plumbing check, NOT model quality)
         run: python -m evals.run --provider scripted --suite tools
 

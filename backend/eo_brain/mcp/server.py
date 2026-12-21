@@ -23,6 +23,11 @@ Either way, one conversation is one orchestrator session (same id) in the
 tools' SessionStore. What is deliberately not implemented is listed in the
 README (MCP endpoint). This module has no HTTP framework in it, so the
 offline tests drive it directly; eo_brain/api/mcp.py adapts it to FastAPI.
+
+The orchestrator's skills (eo_brain/skills/) are served as resources, read
+only: ``skill://eo-brain/<skill>`` is a SKILL.md and
+``skill://eo-brain/<skill>/<file>`` one of its references. Nothing about
+them changes while the server runs, so there are no subscriptions.
 """
 
 from __future__ import annotations
@@ -33,7 +38,6 @@ import copy
 import json
 import logging
 import math
-import re
 import threading
 import time
 import uuid
@@ -42,8 +46,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Tuple
 
-from eo_brain.agent.brain import JOB_TOOLS, SYSTEM_PROMPT, TOOL_SPECS, ToolExecutor
+from eo_brain.agent.brain import CORE_RULES, JOB_TOOLS, TOOL_SPECS, ToolExecutor
 from eo_brain.agent.session import _SESSION_TTL_SEC, SessionStore
+from eo_brain.agent.skills import SkillError, SkillRegistry, default_registry
 from eo_brain.mcp.transport import MAX_BODY_BYTES, accepts, encode, media_type
 
 logger = logging.getLogger(__name__)
@@ -65,6 +70,9 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 HEADER_MISMATCH = -32020
 UNSUPPORTED_VERSION = -32022
+# An unknown resource URI: -32002 up to 2025-11-25; 2026-07-28 uses Invalid
+# Params (-32602) and asks clients to accept -32002 too.
+LEGACY_RESOURCE_NOT_FOUND = -32002
 # Legacy era only: an unknown or expired Mcp-Session-Id. Not a code of the
 # MCP specification; legacy clients (and the reference SDK server) use it
 # with HTTP 404 to tell an expired session from other errors.
@@ -88,40 +96,39 @@ RATE_WINDOW_SEC = 10 * 60
 MAX_CONVERSATIONS = 256
 
 _SPECS = {spec.name: spec for spec in TOOL_SPECS}
+# 2026-07-28 requests whose Mcp-Name header must repeat a field of params.
+_NAMED_METHODS = {"tools/call": "name", "resources/read": "uri"}
 # Tools that use no conversation state: no conversation_id in or out.
 _STATELESS_TOOLS = frozenset({"list_capabilities"})
 
 
-# -- Instructions (from the orchestrator's system prompt) --
+# -- Instructions (shared rules of the orchestrator and its skills) --
 
-# The rules an external agent needs to answer from these tools, by their
-# opening words: errors and limits, the period that ran, numbers only from
-# results, coverage, thresholds, zones versus exact areas, flood = water seen.
-_RULE_OPENINGS = (
-    "If a tool returns an error",
-    "After a successful launch",
-    "Only state numbers",
-    "Questions about what an analysis shows",
-    "An area or share that depends",
-    "Flood and LISA results",
-    "Flood and LISA zones and areas",
-)
+# Skills whose key rules an external agent needs to answer from these tools:
+# coverage and its causes, thresholds, zones versus exact areas, flood = water seen.
+MCP_SKILL_RULES: Tuple[str, ...] = ("eo-coverage-diagnostics", "eo-postgis-analytics")
+RESOURCE_PREFIX = "skill://eo-brain/"
 
 
-def prompt_rules(openings: Tuple[str, ...] = _RULE_OPENINGS) -> List[str]:
-    """The numbered rules of SYSTEM_PROMPT that start with ``openings``, in that order, on one line each."""
-    body = SYSTEM_PROMPT.split("RULES:", 1)[1].strip()
-    rules = [re.sub(r"^\d+\.\s+", "", re.sub(r"\s+", " ", r).strip()) for r in re.split(r"\n(?=\d+\. )", body)]
-    picked = []
-    for opening in openings:
-        hits = [r for r in rules if r.startswith(opening)]
-        if len(hits) != 1:
-            raise RuntimeError(f"SYSTEM_PROMPT: {len(hits)} rules start with {opening!r}, expected 1")
-        picked.append(hits[0])
-    return picked
+def answering_rules(registry: Optional[SkillRegistry] = None,
+                    skills: Tuple[str, ...] = MCP_SKILL_RULES) -> List[str]:
+    """
+    The rules for answers from these tools, one line each: the core rules the
+    orchestrator marks ``mcp`` (errors and limits, the period that ran, numbers
+    only from results), then the "Key rules" of ``skills``, verbatim.
+    """
+    registry = registry or default_registry()
+    rules = [rule.text for rule in CORE_RULES if rule.mcp]
+    for name in skills:
+        key_rules = registry.load(name).key_rules()
+        if not key_rules:
+            raise RuntimeError(f"Skill {name!r} has no '## Key rules' section")
+        rules.extend(key_rules)
+    return rules
 
 
-def instructions(*, modern: bool, ttl_sec: float = _SESSION_TTL_SEC) -> str:
+def instructions(*, modern: bool, ttl_sec: float = _SESSION_TTL_SEC,
+                 registry: Optional[SkillRegistry] = None) -> str:
     lines = [
         "EO Brain analyses satellite data of an area for a period. launch_analysis and "
         "rerun_with_different_algorithm only queue a job: call get_job_status with its job_id "
@@ -137,8 +144,55 @@ def instructions(*, modern: bool, ttl_sec: float = _SESSION_TTL_SEC) -> str:
             f"{int(ttl_sec // 60)} minutes without calls."
         )
     lines.append("Rules of the EO Brain assistant, which apply to answers from these tools:")
-    lines.extend(f"- {rule}" for rule in prompt_rules())
+    lines.extend(f"- {rule}" for rule in answering_rules(registry))
+    lines.append(
+        "The assistant's skills are resources (resources/list): read "
+        f"{RESOURCE_PREFIX}<skill> before the task a skill describes."
+    )
     return "\n".join(lines)
+
+
+# -- Resources (the skills, read only) --
+
+_MARKDOWN = "text/markdown"
+
+
+def _title(text: str) -> Optional[str]:
+    """The first '# ' heading of a markdown file."""
+    for line in text.splitlines():
+        if line.startswith("# "):
+            return line[2:].strip()
+    return None
+
+
+def resource_definitions(registry: SkillRegistry) -> List[Dict[str, Any]]:
+    """Every skill, then its references, in name order: what resources/list gives."""
+    out: List[Dict[str, Any]] = []
+    for meta in registry.metadata():
+        out.append({"uri": f"{RESOURCE_PREFIX}{meta.name}", "name": meta.name,
+                    "description": meta.description, "mimeType": _MARKDOWN})
+        for ref in registry.load(meta.name).references:
+            file = ref.split("/", 1)[1]
+            heading = _title(registry.read_reference(meta.name, ref)) or file
+            out.append({"uri": f"{RESOURCE_PREFIX}{meta.name}/{file}", "name": f"{meta.name}/{file}",
+                        "description": f"Reference of the skill {meta.name}: {heading}.",
+                        "mimeType": _MARKDOWN})
+    return out
+
+
+def read_resource(registry: SkillRegistry, uri: str) -> Optional[str]:
+    """The text behind ``uri``, or None when it names no skill or reference."""
+    if not uri.startswith(RESOURCE_PREFIX):
+        return None
+    parts = uri[len(RESOURCE_PREFIX):].split("/")
+    try:
+        if len(parts) == 1:
+            return registry.load(parts[0]).source
+        if len(parts) == 2:
+            return registry.read_reference(parts[0], parts[1])
+    except SkillError:
+        return None
+    return None
 
 
 # -- Tool definitions (from TOOL_SPECS) --
@@ -417,8 +471,10 @@ class McpServer:
         job_limit = RateLimit(job_calls_per_window, rate_window_sec, clock)
         self._limits = {name: job_limit for name in JOB_TOOLS}
         self._limits["query_database"] = RateLimit(query_calls_per_window, rate_window_sec, clock)
-        self.modern_instructions = instructions(modern=True, ttl_sec=conversation_ttl_sec)
-        self.legacy_instructions = instructions(modern=False, ttl_sec=conversation_ttl_sec)
+        self.skills = tools.skills
+        self.resources = resource_definitions(self.skills)
+        self.modern_instructions = instructions(modern=True, ttl_sec=conversation_ttl_sec, registry=self.skills)
+        self.legacy_instructions = instructions(modern=False, ttl_sec=conversation_ttl_sec, registry=self.skills)
 
     # -- HTTP --
 
@@ -557,7 +613,7 @@ class McpServer:
                     f"client={client.get('name')!r} {client.get('version')!r}")
         result = {
             "protocolVersion": version,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
             "serverInfo": dict(self.server_info),
             "instructions": self.legacy_instructions,
         }
@@ -580,6 +636,10 @@ class McpServer:
             return _Reply(200, _result(id_, {"tools": tool_definitions(version, ttl_sec=self.ttl_sec)}))
         if method == "tools/call":
             return self._call(id_, params, version, conv=conv)
+        if method == "resources/list":
+            return _Reply(200, _result(id_, {"resources": copy.deepcopy(self.resources)}))
+        if method == "resources/read":
+            return self._read(id_, params, modern=False)
         # Errors to a valid request travel with 200 in this era.
         return _Reply(200, _error(id_, METHOD_NOT_FOUND, f"Method not found: {method}"))
 
@@ -604,20 +664,22 @@ class McpServer:
         if mcp_method != method:
             told = "is missing" if mcp_method is None else f"is {mcp_method!r}"
             return _Reply(400, _error(id_, HEADER_MISMATCH, f"Header mismatch: Mcp-Method {told}, the body says {method!r}."))
-        if method == "tools/call":
+        if method in _NAMED_METHODS:
+            # Mcp-Name carries params.name (tools/call) or params.uri (resources/read).
+            field_ = _NAMED_METHODS[method]
             raw = headers.get("mcp-name")
             name = _decode_header_value(raw) if raw is not None else None
-            if name is None or name != params.get("name"):
+            if name is None or name != params.get(field_):
                 told = "is missing" if raw is None else f"is {raw!r}"
                 return _Reply(400, _error(id_, HEADER_MISMATCH, (
-                    f"Header mismatch: Mcp-Name {told}, the body says {params.get('name')!r}.")))
+                    f"Header mismatch: Mcp-Name {told}, the body says {params.get(field_)!r}.")))
 
         server_meta = {_META_SERVER: dict(self.server_info)}
         if method == "server/discover":
             return _Reply(200, _result(id_, {
                 "resultType": "complete",
                 "supportedVersions": list(SUPPORTED_VERSIONS),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "instructions": self.modern_instructions,
                 "ttlMs": _CACHE_TTL_MS, "cacheScope": "public",
                 "_meta": server_meta,
@@ -631,15 +693,24 @@ class McpServer:
             }))
         if method == "tools/call":
             return self._call(id_, params, version, conv=None)
+        if method == "resources/list":
+            return _Reply(200, _result(id_, {
+                "resultType": "complete",
+                "resources": copy.deepcopy(self.resources),
+                "ttlMs": _CACHE_TTL_MS, "cacheScope": "public",
+                "_meta": server_meta,
+            }))
+        if method == "resources/read":
+            return self._read(id_, params, modern=True, server_meta=server_meta)
         if method == "subscriptions/listen":
             return self._listen(id_, params, headers, server_meta)
         return _Reply(404, _error(id_, METHOD_NOT_FOUND, f"Method not found: {method}"))
 
     def _listen(self, id_: Any, params: Dict[str, Any], headers: Dict[str, str], server_meta: Dict[str, Any]) -> _Reply:
         """
-        Nothing here changes while the server runs (no listChanged, no
-        resources), so the stream acknowledges an empty filter and ends at
-        once with the graceful completion result.
+        Nothing here changes while the server runs (no listChanged, and the
+        skills served as resources are fixed), so the stream acknowledges an
+        empty filter and ends at once with the graceful completion result.
         """
         if not isinstance(params.get("notifications", {}), dict):
             return _Reply(200, _error(id_, INVALID_PARAMS, "notifications must be an object."))
@@ -649,6 +720,23 @@ class McpServer:
                "params": {"_meta": {_META_SUBSCRIPTION: id_}, "notifications": {}}}
         done = _result(id_, {"resultType": "complete", "_meta": {_META_SUBSCRIPTION: id_, **server_meta}})
         return _Reply(200, done, preamble=[ack])
+
+    # -- resources/read (both eras) --
+
+    def _read(self, id_: Any, params: Dict[str, Any], *, modern: bool,
+              server_meta: Optional[Dict[str, Any]] = None) -> _Reply:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            return _Reply(200, _error(id_, INVALID_PARAMS, "resources/read needs params.uri, a string."))
+        text = read_resource(self.skills, uri)
+        if text is None:
+            code = INVALID_PARAMS if modern else LEGACY_RESOURCE_NOT_FOUND
+            return _Reply(200, _error(id_, code, "Resource not found", {"uri": uri}))
+        result: Dict[str, Any] = {"contents": [{"uri": uri, "mimeType": _MARKDOWN, "text": text}]}
+        if modern:
+            result = {"resultType": "complete", **result, "ttlMs": _CACHE_TTL_MS, "cacheScope": "public",
+                      "_meta": server_meta or {}}
+        return _Reply(200, _result(id_, result))
 
     # -- tools/call (both eras) --
 

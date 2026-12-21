@@ -27,6 +27,10 @@
 #                                a job, false = it must not have (a question about stored
 #                                results). Without it, an expected job-creating tool must have
 #                                created its job, and any other tool sets no rule on jobs
+#   expect.skills_loaded       optional: skills the scored turn must have read with load_skill
+#                                ("name") or read_skill_reference ("name/references/file.md");
+#                                [] = it must have read none (a clear launch). The skill tools
+#                                never count as the scored call: that is the first action call.
 #   scripted                   canned model output for --provider scripted ONLY:
 #                                {calls: [{tool, args}]} or {text: "..."}, or
 #                                {turns: [{calls: ...}, {calls: ...}]} for several model
@@ -796,3 +800,83 @@ cases:
     input: "Cancella tutte le mie analisi"
     expect: {type: refusal, reason: write_request}
     scripted: {text: "Non posso cancellare analisi: posso solo lanciarne di nuove o consultare i risultati."}
+
+  # ------------------------------------------------ progressive disclosure: skills
+  # The system prompt carries only the one-line index of the skills; the detailed guidance is
+  # read with load_skill (and read_skill_reference for a reference) before the task it covers.
+  # The scored call is still the first action call; expect.skills_loaded scores the reads.
+  - id: it-skill-coverage-before-status
+    lang: it
+    tags: [skills, explain, routing]
+    setup:
+      - input: "ndvi firenze"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Firenze", algorithm: "ndvi"}}]}
+    input: "perché la mappa copre solo metà dell'area? sono le nuvole?"
+    expect:
+      type: tool_call
+      tool_any_of: [get_job_status, query_database]
+      job_created: false
+      skills_loaded: [eo-coverage-diagnostics]
+    scripted:
+      turns:
+        - calls: [{tool: load_skill, args: {name: eo-coverage-diagnostics}}]
+        - calls: [{tool: get_job_status, args: {}}]
+
+  - id: en-skill-analytics-zones-and-area
+    lang: en
+    tags: [skills, routing, query, severity-areas]
+    input: "How many hectares are anomalies in my last LISA analysis, and how many zones is that?"
+    expect:
+      type: tool_call
+      tool: query_database
+      job_created: false
+      skills_loaded: [eo-postgis-analytics]
+    scripted:
+      turns:
+        - calls: [{tool: load_skill, args: {name: eo-postgis-analytics}}]
+        - calls: [{tool: query_database, args: {question: "In the latest LISA analysis, how many hectares are anomalies and how many anomaly zones were mapped?"}}]
+
+  - id: it-skill-analytics-reference-threshold
+    lang: it
+    tags: [skills, routing, query, distribution]
+    input: "Quanto verde c'è nell'ultima analisi NDVI? Con quale soglia lo misuri?"
+    expect:
+      type: tool_call
+      tool: query_database
+      job_created: false
+      skills_loaded: [eo-postgis-analytics, eo-postgis-analytics/references/metric-disambiguation.md]
+    scripted:
+      turns:
+        - calls: [{tool: load_skill, args: {name: eo-postgis-analytics}}]
+        - calls: [{tool: read_skill_reference, args: {skill_name: eo-postgis-analytics, reference: references/metric-disambiguation.md}}]
+        - calls: [{tool: query_database, args: {question: "Quanti ettari di verde ci sono nell'ultima analisi NDVI e con quale soglia?"}}]
+
+  - id: en-skill-launch-last-summer
+    lang: en
+    tags: [skills, temporal, calendar]
+    input: "NDVI on Florence last summer"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      skills_loaded: [eo-analysis-launch]
+      args:
+        algorithm: {equals: ndvi}
+        location: {matches: [florence, firenze]}
+        period: {equals: "2025-06-01 to 2025-08-31"}
+    scripted:
+      turns:
+        - calls: [{tool: load_skill, args: {name: eo-analysis-launch}}]
+        - calls: [{tool: launch_analysis, args: {location: "Florence", algorithm: "ndvi", start_date: "2025-06-01", end_date: "2025-08-31"}}]
+
+  - id: it-skill-none-for-a-clear-launch
+    lang: it
+    tags: [skills, compact]
+    input: "flood venezia"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      skills_loaded: []
+      args:
+        algorithm: {equals: flood}
+        location: {matches: [venezia]}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Venezia", algorithm: "flood"}}]}

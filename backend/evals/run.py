@@ -204,6 +204,9 @@ def print_table(results: List[CaseResult]) -> None:
             print(f"    -> {one_line(r.note or detail or r.tool_errors or r.reply_text)}")
         if r.guard_blocked:
             print(f"    -> needs-user guard refused {r.guard_blocked} job-creating call(s)")
+        if r.skills_loaded or r.skills_ok is False:
+            verdict = "" if r.skills_ok is None else (" (as expected)" if r.skills_ok else " (NOT as expected)")
+            print(f"    -> skills read: {', '.join(r.skills_loaded) or 'none'}{verdict}")
 
 
 def print_summary(summary: Dict[str, Any], stop_reason: Optional[str] = None) -> None:
@@ -214,6 +217,8 @@ def print_summary(summary: Dict[str, Any], stop_reason: Optional[str] = None) ->
     print(f"argument accuracy       {_fmt_rate(summary['argument_accuracy'])}")
     print(f"correct-refusal rate    {_fmt_rate(summary['correct_refusal_rate'])}")
     print(f"routing accuracy        {_fmt_rate(summary['routing_accuracy'])}  (query_database vs launch_analysis)")
+    print(f"skill loading accuracy  {_fmt_rate(summary['skill_loading_accuracy'])}  "
+          f"(cases with expect.skills_loaded; skills read in {summary['cases_with_skills_loaded']} case(s))")
     print(f"false refusals          {summary['false_refusals']}")
     print(f"setup failures          {summary['setup_failures']}  (a setup turn was answered but created no job)")
     print(f"needs-user guard fired  {summary['guard_blocked_cases']} case(s)  "

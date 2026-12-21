@@ -13,11 +13,12 @@ from pathlib import Path
 import pytest
 
 import eo_brain
-from eo_brain.agent.brain import SYSTEM_PROMPT, Agent
+from eo_brain.agent.brain import Agent
 from eo_brain.agent.data_agent import MAX_SQL_ATTEMPTS, DataAgent
 from eo_brain.agent.llm import ModelTurn, ProviderError, ToolCall, ToolResults, UserMessage
 from eo_brain.agent.providers.scripted import ScriptedProvider, relay_tool_results
 from eo_brain.agent.session import SessionStore
+from eo_brain.agent.skills import default_registry
 from eo_brain.agent.sql_exec import ColumnDoc, QueryError, QueryResult, SchemaDoc, ViewDoc, shape_result
 from evals.stubs import FIXED_NOW, InMemoryJobRepository, StubGeocoder
 
@@ -135,8 +136,9 @@ def test_prompt_names_zone_counts_and_class_areas_apart():
     assert "a name ending in _incl_small_patches for an area or share of agent.severity_areas" in rule
     assert "mapped_zones_area_ha for an area summed over zones" in rule
     assert "which also names the flood and lisa columns" in flat.split(" 6. ")[1].split(" 7. ")[0]
-    # the orchestrator's rule 16 reads the rows by the same two names
-    orchestrator_rule = " ".join(SYSTEM_PROMPT.split()).split(" 16. ")[1]
+    # the orchestrator's analytics skill reads the rows by the same two names
+    orchestrator_rule = next(r for r in default_registry().load("eo-postgis-analytics").key_rules()
+                             if r.startswith("Flood and LISA zones and areas"))
     assert "_incl_small_patches" in orchestrator_rule and "mapped_zones_area_ha" in orchestrator_rule
 
 

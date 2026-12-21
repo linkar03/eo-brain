@@ -12,7 +12,7 @@ from uuid import UUID
 import pytest
 
 from eo_brain.agent import brain
-from eo_brain.agent.brain import Agent, SYSTEM_PROMPT, TOOL_SPECS
+from eo_brain.agent.brain import AGENT_TOOL_SPECS, Agent, CORE_RULES, SYSTEM_PROMPT, TOOL_SPECS
 from eo_brain.agent.llm import (
     ModelTurn,
     ProviderError,
@@ -23,6 +23,7 @@ from eo_brain.agent.llm import (
 )
 from eo_brain.agent.providers.scripted import ScriptedProvider, relay_tool_results
 from eo_brain.agent.session import SessionStore
+from eo_brain.agent.skills import default_registry
 from evals.stubs import FIXED_NOW, InMemoryJobRepository, StubGeocoder
 
 GAZETTEER = [
@@ -101,7 +102,8 @@ def test_provider_receives_system_prompt_and_all_tools():
         SYSTEM_PROMPT + "\nTODAY: 2026-01-15 (UTC). Use it to resolve 'today', 'yesterday', "
         "'this month' and dates given without a year."
     )
-    assert rec.tool_names == [t.name for t in TOOL_SPECS]
+    assert rec.tool_names == [t.name for t in AGENT_TOOL_SPECS]
+    assert rec.tool_names == [t.name for t in TOOL_SPECS] + ["load_skill", "read_skill_reference"]
     assert rec.messages == [UserMessage(text="ciao")]
 
 
@@ -484,15 +486,31 @@ def test_launch_schema_takes_calendar_dates_and_states_no_maximum():
     assert "maximum" not in str(spec.parameters) and "maximum" not in SYSTEM_PROMPT
 
 
+RULES = {rule.key: rule.text for rule in CORE_RULES}
+
+
 def test_prompt_rules_for_calendar_periods():
-    flat = " ".join(SYSTEM_PROMPT.split())  # rules are wrapped with continuation lines
-    rule10 = flat.split(" 10. ")[1].split(" 11. ")[0]
-    assert "Never convert a calendar period into days_back" in rule10
-    assert "most recent occurrence that is not in the future" in rule10
-    assert "pass start_date and end_date" in rule10 and "needs_user" in rule10
-    rule6 = flat.split(" 6. ")[1].split(" 7. ")[0]
-    assert "start and end dates from the tool result (date_range)" in rule6
-    assert "never only as a number of days" in rule6
+    period = RULES["period"]
+    assert "never convert a calendar period into days_back" in period
+    assert "most recent occurrence that is not in the future" in period
+    assert "a month still in progress ends today" in period
+    assert "start_date and end_date" in period and "never shorten or shift it" in period
+    # a needs_user answer goes back to the user (the rule for every tool result)
+    assert "If the result has needs_user, only the user can resolve it" in RULES["errors"]
+    after = RULES["after_launch"]
+    assert "start and end dates from the tool result (date_range)" in after
+    assert "never only as a number of days" in after
+    # the worked cases are in the launch skill, loaded when the period needs reading
+    skill = default_registry().load("eo-analysis-launch").body
+    assert "For a month still in progress, or a period \"to today\"" in skill
+    assert "Never shorten or shift a period yourself" in skill
+
+
+def test_every_core_rule_is_in_the_system_prompt_in_order():
+    flat = SYSTEM_PROMPT
+    positions = [flat.index(f"{i}. {rule.text}") for i, rule in enumerate(CORE_RULES, 1)]
+    assert positions == sorted(positions)
+    assert len({rule.key for rule in CORE_RULES}) == len(CORE_RULES)
 
 
 # The reply states the period that ran (code-written when the model's text lacks the dates).
@@ -781,14 +799,25 @@ def test_get_job_status_without_id_and_without_a_job_says_so():
 
 
 def test_prompt_forbids_invented_causes():
-    rule = brain.SYSTEM_PROMPT.split("13.")[1]
-    assert "only from tool results" in rule and "never offer causes" in rule
-    assert "get_job_status" in rule and "query_database" in rule
+    # the core routes "why does the map look like this" and says when to load the coverage skill
+    assert "why the map of an analysis of this conversation looks the way it does -> get_job_status" in RULES["route"]
+    assert "when you explain coverage or why a map looks the way it does" in SYSTEM_PROMPT
+    assert "- eo-coverage-diagnostics: " in SYSTEM_PROMPT
+    rules = " ".join(default_registry().load("eo-coverage-diagnostics").key_rules())
+    assert "only from tool results" in rules and "never offer causes" in rules
+    assert "get_job_status" in rules and "query_database" in rules
+
+
+def analytics_rule(opening: str) -> str:
+    """The key rule of the analytics skill that starts with ``opening`` (it is also an MCP instruction)."""
+    rules = [r for r in default_registry().load("eo-postgis-analytics").key_rules() if r.startswith(opening)]
+    assert len(rules) == 1, rules
+    return rules[0]
 
 
 def test_prompt_states_a_threshold_with_every_figure_that_depends_on_one():
-    flat = " ".join(SYSTEM_PROMPT.split())
-    rule = flat.split(" 14. ")[1]
+    assert "when you answer with figures from query_database (thresholds, flood, LISA, zones, areas)" in SYSTEM_PROMPT
+    rule = analytics_rule("An area or share that depends on an index threshold")
     assert "stated with that threshold, from the threshold column of the rows" in rule
     assert "if the user named none, say it is the app's default" in rule
     assert "NDVI 0.65 for dense green vegetation" in rule and "0 for water with NDWI or MNDWI" in rule
@@ -796,12 +825,11 @@ def test_prompt_states_a_threshold_with_every_figure_that_depends_on_one():
     # the question reaches the data agent with the user's threshold, and the routing says where it goes
     spec = next(t for t in TOOL_SPECS if t.name == "query_database")
     assert "how much green" in spec.description and "with any threshold the user gave" in spec.description
-    assert "how much green or how much water) with query_database" in flat
+    assert "how much green, how much water" in spec.description
 
 
 def test_prompt_states_zone_counts_with_their_size_and_flood_water_as_water_seen():
-    flat = " ".join(SYSTEM_PROMPT.split())
-    rule = flat.split(" 15. ")[1].split(" 16. ")[0]
+    rule = analytics_rule("Flood and LISA results")
     assert "state a number of zones (anomalies, flooded areas) with the minimum zone size" in rule
     assert "the number of smaller patches left out" in rule
     assert "permanent water (sea, lakes, rivers) included" in rule
@@ -810,15 +838,14 @@ def test_prompt_states_zone_counts_with_their_size_and_flood_water_as_water_seen
     # routing: such questions are about stored results
     spec = next(t for t in TOOL_SPECS if t.name == "query_database")
     assert "for flood and LISA, the exact hectares and share of each severity" in spec.description
-    assert "for flood and LISA, the exact hectares and share of each severity" in flat
+    assert "Questions about analyses that already exist" in RULES["route"] and "query_database" in RULES["route"]
 
 
 def test_prompt_keeps_zone_counts_and_class_areas_apart():
     """Live reply of 2026-11-27 (LISA, Fiesole): "534 anomaly zones (of at least 1,600 m2) were
     mapped, covering 394.28 hectares". Every number was in the rows, but 394.28 ha is the area of
     the anomaly classes, small patches included; the 534 zones alone cover 143.44 ha."""
-    flat = " ".join(SYSTEM_PROMPT.split())
-    rule = flat.split(" 16. ")[1]
+    rule = analytics_rule("Flood and LISA zones and areas")
     assert "zones and areas are two measures; never merge them" in rule
     assert "The hectares and share of a severity, of the anomalies or of the water are the exact area" in rule
     assert "every pixel, the smaller patches included" in rule
@@ -828,12 +855,12 @@ def test_prompt_keeps_zone_counts_and_class_areas_apart():
     assert 'never as what the zones cover ("3 zones covering 12.64 ha", "Alert: 3 zones | 12.64 ha")' in rule
     # the area of the zones is said only of a column the data agent names as such
     assert "Zones cover only an area the rows give as theirs (mapped_zones_area_ha)" in rule
-    # the capability list and the tool description name them as two measures, not as one figure
+    # the tool description and the skill index name them as two measures, not as one figure
     spec = next(t for t in TOOL_SPECS if t.name == "query_database")
     assert "and, as a separate measure, the number of mapped zones" in spec.description
-    assert "and, as a separate measure, how many zones were mapped" in flat
-    assert "share of each severity and how many zones" not in flat
     assert "share of each severity and the number of mapped zones" not in spec.description
+    assert "flood and LISA zone counts versus class areas" in SYSTEM_PROMPT
+    assert "share of each severity and how many zones" not in SYSTEM_PROMPT
 
 
 # ---------------------------------------------------------------- module entry point
@@ -843,13 +870,17 @@ def test_chat_without_api_key(monkeypatch):
     monkeypatch.setattr(brain, "_default_agent", None)
     assert brain.chat("ndvi firenze", "s1") == {
         "text": "AI agent is not configured. Set GEMINI_API_KEY.", "job_id": None, "bbox": None, "query": None,
+        "skills_loaded": [], "tool_trace": [], "spoken_text": None,
     }
 
 
 def test_chat_uses_injected_default_agent(monkeypatch):
     h = Harness([text("ciao")])
     monkeypatch.setattr(brain, "_default_agent", h.agent)
-    assert brain.chat("ciao", "s1") == {"text": "ciao", "job_id": None, "bbox": None, "query": None}
+    assert brain.chat("ciao", "s1") == {
+        "text": "ciao", "job_id": None, "bbox": None, "query": None,
+        "skills_loaded": [], "tool_trace": [], "spoken_text": None,
+    }
 
 
 def test_launch_reports_a_geocoder_fallback():

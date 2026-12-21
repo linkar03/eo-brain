@@ -4,7 +4,8 @@ eo_brain.mcp.transport): handshake and version negotiation in both eras,
 the tool list against TOOL_SPECS, tool calls through the orchestrator's own
 validation (stub geocoder, in-memory jobs, scripted data agent), JSON-RPC
 errors, notifications, sessions and conversation handles, and the transport
-checks. No network, no database, no LLM, no web framework.
+checks. No network, no database, no LLM, no web framework. The skills served
+as resources are tested in test_skills.py.
 """
 
 import base64
@@ -17,10 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from eo_brain.agent.brain import JOB_TOOLS, SYSTEM_PROMPT, TOOL_SPECS, ToolExecutor
+from eo_brain.agent.brain import CORE_RULES, JOB_TOOLS, SYSTEM_PROMPT, TOOL_SPECS, ToolExecutor
 from eo_brain.agent.data_agent import DataAgent
 from eo_brain.agent.providers.scripted import ScriptedProvider
 from eo_brain.agent.session import SessionStore
+from eo_brain.agent.skills import SkillRegistry, default_registry
 from eo_brain.mcp import server as mcp
 from eo_brain.mcp.server import LEGACY_VERSIONS, MODERN_VERSIONS, SUPPORTED_VERSIONS, McpServer
 from eo_brain.mcp.transport import MAX_BODY_BYTES, accepts, host_allowed, origin_allowed, refusal
@@ -101,6 +103,8 @@ class Harness:
         h = {"MCP-Protocol-Version": version, "Mcp-Method": method}
         if method == "tools/call":
             h["Mcp-Name"] = params.get("name")
+        if method == "resources/read":
+            h["Mcp-Name"] = params.get("uri")
         h.update(headers or {})
         h = {k: v for k, v in h.items() if v is not None}
         return self.post({"jsonrpc": "2.0", "id": id_ if id_ is not None else self.next_id(),
@@ -136,7 +140,7 @@ def h():
 def test_initialize_echoes_each_legacy_version_and_opens_a_session(h, version):
     sid, result = h.initialize(version)
     assert result["protocolVersion"] == version
-    assert result["capabilities"] == {"tools": {}}  # nothing else declared
+    assert result["capabilities"] == {"tools": {}, "resources": {}}  # nothing else declared
     assert result["serverInfo"] == {"name": "eo-brain", "version": "test"}
     assert "get_job_status" in result["instructions"]
     assert len(sid) == 32 and all(c in "0123456789abcdef" for c in sid)
@@ -183,7 +187,7 @@ def test_modern_discover_lists_every_version_with_caching_hints(h):
     result = msg["result"]
     assert result["resultType"] == "complete"
     assert result["supportedVersions"] == list(SUPPORTED_VERSIONS) == [MODERN, *LEGACY_VERSIONS]
-    assert result["capabilities"] == {"tools": {}}
+    assert result["capabilities"] == {"tools": {}, "resources": {}}
     assert isinstance(result["ttlMs"], int) and result["ttlMs"] >= 0 and result["cacheScope"] == "public"
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "eo-brain"
     assert "conversation_id" in result["instructions"]
@@ -232,7 +236,8 @@ def test_modern_request_needs_client_capabilities_and_a_string_version(h):
     assert r.status == 400 and error_of(r)["code"] == -32602
 
 
-@pytest.mark.parametrize("method", ["ping", "resources/list", "prompts/list", "logging/setLevel", "nope"])
+@pytest.mark.parametrize("method", ["ping", "resources/subscribe", "resources/templates/list", "prompts/list",
+                                    "logging/setLevel", "nope"])
 def test_modern_unknown_method_is_404_method_not_found(h, method):
     r = h.modern(method)
     assert r.status == 404 and error_of(r)["code"] == -32601
@@ -247,7 +252,8 @@ def test_legacy_ping_and_unknown_methods(h):
     sid, _ = h.initialize()
     r = h.legacy(sid, "ping")
     assert r.status == 200 and r.json()["result"] == {}
-    for method in ("resources/list", "prompts/list", "logging/setLevel", "server/discover"):
+    for method in ("resources/subscribe", "resources/templates/list", "prompts/list", "logging/setLevel",
+                   "server/discover"):
         r = h.legacy(sid, method)
         assert r.status == 200 and error_of(r)["code"] == -32601, method
 
@@ -678,19 +684,42 @@ def test_accepts_reads_q_values():
 # ---------------------------------------------------------------- instructions
 
 def test_instructions_carry_the_answering_rules_and_stay_short():
+    rules = mcp.answering_rules()
     for modern in (True, False):
         text = mcp.instructions(modern=modern)
         assert len(text) < 4096  # clients truncate longer instructions
-        for rule in mcp.prompt_rules():
-            assert rule in text
+        for rule in rules:
+            assert f"- {rule}" in text
         assert ("conversation_id" in text) is modern
         for phrase in ("get_job_status", "view_url", "date_range", "water seen in the analysis period",
                        "threshold", "smaller patches", "coverage", "never choose one yourself"):
             assert phrase in text, phrase
-    flat = " ".join(SYSTEM_PROMPT.split())
-    assert all(rule in flat for rule in mcp.prompt_rules())  # verbatim, only whitespace collapsed
+        assert "skill://eo-brain/" in text and "resources/list" in text
 
 
-def test_a_missing_prompt_rule_is_an_error():
+def test_instructions_rules_are_the_orchestrators_own_verbatim():
+    """Alignment: the MCP rules are the core rules marked mcp, then the "Key rules" of the
+    coverage and analytics skills, word for word, so an external agent and the chat model
+    answer under the same rules."""
+    rules = mcp.answering_rules()
+    core = [rule.text for rule in CORE_RULES if rule.mcp]
+    assert {rule.key for rule in CORE_RULES if rule.mcp} == {"errors", "after_launch", "numbers"}
+    assert rules[:len(core)] == core
+    assert all(f"{i}. {text}" in SYSTEM_PROMPT for i, text in
+               ((i, r.text) for i, r in enumerate(CORE_RULES, 1) if r.mcp))
+    skill_rules = rules[len(core):]
+    registry = default_registry()
+    sources = {name: registry.load(name) for name in mcp.MCP_SKILL_RULES}
+    assert skill_rules == [rule for name in mcp.MCP_SKILL_RULES for rule in sources[name].key_rules()]
+    for name, doc in sources.items():
+        for rule in doc.key_rules():
+            assert f"- {rule}\n" in doc.body, (name, rule)  # one line each in the SKILL.md
+    assert len(skill_rules) == 5
+
+
+def test_a_skill_without_key_rules_is_an_error(tmp_path):
+    skill = tmp_path / "no-rules"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: no-rules\ndescription: d\n---\n# Body\n", encoding="utf-8")
     with pytest.raises(RuntimeError):
-        mcp.prompt_rules(("There is no rule that starts like this",))
+        mcp.answering_rules(SkillRegistry(tmp_path), ("no-rules",))

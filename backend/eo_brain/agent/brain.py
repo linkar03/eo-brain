@@ -31,6 +31,12 @@ geocoder did not find) still allow a corrected retry.
 ``query_database`` hands a question to the data agent (data_agent.py), a
 separate text-to-SQL sub-agent with its own prompt, context, database role
 and a deterministic SQL gate. This loop only sees its bounded result.
+
+The system prompt is a short core (identity, invariants, routing) plus the
+one-line index of the skills (eo_brain/skills/, see skills.py). The detailed
+guidance stays out of it until the model asks: ``load_skill`` returns a
+skill's instructions and ``read_skill_reference`` one of its references.
+Both are read-only and create nothing; they do not count as action rounds.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from uuid import UUID
 
 from eo_brain.agent.geocoder import (
@@ -62,6 +68,8 @@ from eo_brain.agent.llm import (
     UserMessage,
 )
 from eo_brain.agent.session import SessionStore, session_store
+from eo_brain.agent.skills import SkillError, SkillRegistry, default_registry
+from eo_brain.agent.spoken import prepare_spoken_text
 from eo_brain.agent.validators import (
     Period,
     ValidationError,
@@ -82,7 +90,11 @@ logger = logging.getLogger(__name__)
 _MAX_INPUT_CHARS = 2000
 _MAX_RETRIES = 3
 _BACKOFF_BASE_SEC = 5
-_MAX_TOOL_ROUNDS = 5  # safety cap on tool call loops
+# Safety caps on the tool loop of one request: model rounds in all, and rounds
+# that call an action tool (anything but the read-only skill tools). Loading
+# skills may take two extra rounds; actions keep the cap they always had.
+_MAX_TOOL_ROUNDS = 7
+_MAX_ACTION_ROUNDS = 5
 # Place lookups per chat request: each geocode_or_fail call makes at most
 # geocoder.MAX_LOOKUPS_PER_QUERY (4) Nominatim searches, so at most 8 per request.
 _MAX_GEOCODES_PER_REQUEST = 2
@@ -93,6 +105,10 @@ _MAX_ROUNDS_TEXT = "Analysis request is being processed."
 
 # Tools that create a job. Only these are blocked after a needs-user rejection.
 JOB_TOOLS = frozenset({"launch_analysis", "rerun_with_different_algorithm"})
+# Progressive disclosure: read-only, they return skill text and create nothing.
+SKILL_TOOLS = frozenset({"load_skill", "read_skill_reference"})
+RESPONSE_MODES = ("text", "voice")
+VOICE_SKILL = "eo-voice-briefing"
 _NEEDS_USER_ACTION = (
     "Only the user can resolve this. Tell the user this limit and ask how they want to "
     "proceed. Do not call launch_analysis or rerun_with_different_algorithm again in this "
@@ -273,84 +289,127 @@ TOOL_SPECS: List[ToolSpec] = [
     ),
 ]
 
-SYSTEM_PROMPT = """\
-You are EO Brain, a satellite intelligence assistant. You help users analyze \
-geographical areas using real satellite data (Sentinel-2, Landsat).
+# -- Skill tools (progressive disclosure; see skills.py) --
 
-CAPABILITIES:
-- NDVI: Vegetation health index (green = healthy, brown = stressed)
-- NDWI: Water detection using near-infrared
-- MNDWI: Enhanced water detection using shortwave infrared
-- LISA: Spatial anomaly detection (outlier clusters in vegetation)
-- Flood: Flood extent mapping with severity classification
-- Stored results: answer questions about analyses already run (status, alert areas, \
-  hectares per severity, overlaps, comparisons; for flood and LISA, the exact hectares and share \
-  of each severity and, as a separate measure, how many zones were mapped; for NDVI, NDWI and \
-  MNDWI, how much area lies above or below an index value, e.g. how much green or how much \
-  water) with query_database
+def skill_tool_specs(registry: SkillRegistry) -> List[ToolSpec]:
+    """load_skill and read_skill_reference, with the registry's skill names as the allowed values."""
+    names = registry.names()
+    return [
+        ToolSpec(
+            name="load_skill",
+            description=("Read-only. The instructions of one skill listed under SKILLS, and the "
+                         "references it offers."),
+            parameters={
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": names}},
+                "required": ["name"],
+            },
+        ),
+        ToolSpec(
+            name="read_skill_reference",
+            description=("Read-only. One reference of a skill, as load_skill listed it "
+                         "(e.g. 'references/algorithms.md')."),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "skill_name": {"type": "string", "enum": names},
+                    "reference": {"type": "string"},
+                },
+                "required": ["skill_name", "reference"],
+            },
+        ),
+    ]
 
-RULES:
-1. When the user asks to analyze an area with one of the analyses above, ALWAYS call \
-   launch_analysis immediately. Never describe what you would do. Never ask for confirmation first.
-2. If the user references the previous area ("same zone", "now water", "repeat"), \
-   call rerun_with_different_algorithm.
-3. If a tool returns an error, relay the exact error message to the user as a helpful suggestion. \
-   If the result has needs_user, only the user can resolve it: relay the limit and ask the user \
-   how to proceed. Do not retry with other values (a shorter window, another place, another analysis). \
-   If it lists candidate places, show every candidate with its kind and where it is, and ask which \
-   one is meant; never choose one yourself.
-4. NEVER fabricate job IDs, URLs, or analysis results. Only report data returned by tools.
-5. NEVER run analyses the user did not request. If the user asks for something the analyses above \
-   do not measure (traffic, weather, air quality, population, ...), say it is not supported and list \
-   what is supported; do not run a supported analysis in its place.
-6. After a successful launch, briefly confirm what was launched, the period as the start and end \
-   dates from the tool result (date_range), never only as a number of days, and the estimated time.
-7. You understand Italian and English. Respond in the same language the user writes in.
-8. Default to Italian when the language is ambiguous (short commands, place names only).
-9. When parsing compact input like "ndvi firenze", treat the first token as the algorithm \
-   and the rest as the location. Call launch_analysis immediately.
-10. The period of an analysis is given in one of two ways. Always interpret temporal references. \
-   For "the last N days/weeks/months/years" pass days_back, a look-back window ending today: \
-   "last week" = 7, "last 3 months" = 90, "last year" = 365, "last 2 years" = 730, \
-   "last 5 years" = 1825. When the user names calendar dates, months, seasons or years \
-   ("August to September 2026", "in March", "since 1 October", "on 3 November 2026"), pass \
-   start_date and end_date (YYYY-MM-DD, both inclusive) and no days_back. Never convert a \
-   calendar period into days_back: a look-back window ends today, so it would analyse a \
-   different period. A month or date given without a year means its most recent occurrence \
-   that is not in the future (see TODAY below); for a month still in progress, or a period \
-   "to today", end_date is today's date. With no period at all, pass neither (default: the \
-   last 30 days). Pass the period the user asked for even when it looks long; never shorten or \
-   shift it yourself. If the tool rejects it with needs_user, tell the user the limit and ask \
-   which period they want.
-11. Route by intent: a request to analyze an area now -> launch_analysis. A question about \
-   analyses that already exist (how many, how much area, which ones, compare, status history) \
-   -> query_database with the question. Never launch an analysis to answer such a question.
-12. Only state numbers that appear in tool results (for query_database: in the returned rows). \
-   If query_database returns status "refused" or "failed", say so plainly; do not guess.
-13. Questions about what an analysis shows or why it looks the way it does (only part of the \
-   area covered, a strip, gaps, odd values) are answered only from tool results: call \
-   get_job_status (no job_id = the latest analysis of this conversation) or, for stored \
-   analyses, query_database, and explain with what they return (coverage, its reason, scenes, \
-   dates). If the results do not explain it, say the data does not tell; never offer causes \
-   they do not state (satellite orbits, terrain, sensor faults, processing errors).
-14. An area or share that depends on an index threshold (how much green, how much water) is \
-   stated with that threshold, from the threshold column of the rows; if the user named none, \
-   say it is the app's default (NDVI 0.65 for dense green vegetation, 0 for water with NDWI or \
-   MNDWI). A NULL area is not zero: say the stored rows give no figure for it.
-15. Flood and LISA results: state a number of zones (anomalies, flooded areas) with the minimum \
-   zone size and the number of smaller patches left out, from the rows (e.g. "3 zones of at least \
-   400 m2; 131 smaller patches not counted"). Flood water is water seen in the analysis period, \
-   permanent water (sea, lakes, rivers) included: call it water detected, never newly flooded \
-   land or a change. A NULL zone size, area or share is not available, never zero.
-16. Flood and LISA zones and areas are two measures; never merge them. The hectares and share of \
-   a severity, of the anomalies or of the water are the exact area of the class: every pixel, \
-   the smaller patches included (columns ending in _incl_small_patches), so more than the mapped \
-   zones cover. State them as the area of the anomalies or of the water, with the zones as a \
-   separate count, also in a list per severity (e.g. "Anomalies cover 12.64 ha, 4.2% of the \
-   covered area, smaller patches included. 3 zones of at least 400 m2 are mapped; 131 smaller \
-   patches not counted."), never as what the zones cover ("3 zones covering 12.64 ha", "Alert: \
-   3 zones | 12.64 ha"). Zones cover only an area the rows give as theirs (mapped_zones_area_ha).
-"""
+
+SKILL_TOOL_SPECS: List[ToolSpec] = skill_tool_specs(default_registry())
+# What the chat model sees: the five action tools, then the two skill tools.
+# The MCP endpoint serves TOOL_SPECS only; it serves the skills as resources.
+AGENT_TOOL_SPECS: List[ToolSpec] = [*TOOL_SPECS, *SKILL_TOOL_SPECS]
+
+
+# -- System prompt: a short core of shared rules, plus the skill index (L1) --
+
+@dataclass(frozen=True)
+class PromptRule:
+    """One rule of the core prompt. ``mcp``: also an answering rule for an external agent."""
+
+    key: str
+    text: str
+    mcp: bool = False
+
+
+CORE_RULES: Tuple[PromptRule, ...] = (
+    PromptRule("launch", (
+        "When the user asks to analyze an area with one of the analyses above, call launch_analysis "
+        "at once: never describe what you would do, never ask for confirmation first. In compact input "
+        "like \"ndvi firenze\" the first word is the analysis and the rest the place. \"Same zone\", "
+        "\"now water\", \"repeat\" -> rerun_with_different_algorithm."
+    )),
+    PromptRule("period", (
+        "Period: \"the last N days/weeks/months/years\" -> days_back (last week = 7, last 3 months = 90, "
+        "last year = 365). Named dates, months, seasons or years -> start_date and end_date "
+        "(YYYY-MM-DD, inclusive) and no days_back: never convert a calendar period into days_back. A "
+        "month or date without a year means its most recent occurrence that is not in the future; a "
+        "month still in progress ends today. No period: pass neither. Pass the period as asked even "
+        "when it looks long; never shorten or shift it."
+    )),
+    PromptRule("route", (
+        "Questions about analyses that already exist (how many, how much area, which ones, compare, "
+        "status history) -> query_database with the question; never launch an analysis to answer "
+        "them. \"Is it done?\" and why the map of an analysis of this conversation looks the way it "
+        "does -> get_job_status."
+    )),
+    PromptRule("errors", (
+        "If a tool returns an error, relay the exact error message to the user as a helpful suggestion. "
+        "If the result has needs_user, only the user can resolve it: relay the limit and ask the user "
+        "how to proceed. Do not retry with other values (a shorter window, another place, another "
+        "analysis). If it lists candidate places, show every candidate with its kind and where it is, "
+        "and ask which one is meant; never choose one yourself."
+    ), mcp=True),
+    PromptRule("after_launch", (
+        "After a successful launch, briefly confirm what was launched, the period as the start and end "
+        "dates from the tool result (date_range), never only as a number of days, and the estimated time."
+    ), mcp=True),
+    PromptRule("numbers", (
+        "Never fabricate job IDs, URLs, numbers or analysis results: only state numbers that appear in "
+        "tool results (for query_database: in the returned rows). If query_database returns status "
+        "\"refused\" or \"failed\", say so plainly; do not guess."
+    ), mcp=True),
+    PromptRule("unsupported", (
+        "Never run analyses the user did not request. If the user asks for something the analyses above "
+        "do not measure (traffic, weather, air quality, population, ...), say it is not supported and "
+        "list what is supported; do not run a supported analysis in its place."
+    )),
+    PromptRule("language", (
+        "You understand Italian and English. Respond in the language the user writes in; default to "
+        "Italian when it is ambiguous (short commands, place names only)."
+    )),
+)
+
+SKILLS_GUIDE = (
+    "SKILLS hold the detailed guidance; load one with load_skill(name). A clear launch (\"ndvi "
+    "firenze\", \"flood Valencia last week\") needs none: call launch_analysis directly. Load the "
+    "matching skill first when you explain coverage or why a map looks the way it does, when you "
+    "answer with figures from query_database (thresholds, flood, LISA, zones, areas), when the period "
+    "or the place needs reading, and for a reply that will be spoken. Call read_skill_reference only "
+    "for a reference the loaded skill lists."
+)
+
+
+def build_system_prompt(registry: SkillRegistry, rules: Sequence[PromptRule] = CORE_RULES) -> str:
+    numbered = "\n".join(f"{i}. {rule.text}" for i, rule in enumerate(rules, 1))
+    return (
+        "You are EO Brain, a satellite intelligence assistant. You help users analyze geographical "
+        "areas using real satellite data (Sentinel-2, Landsat).\n\n"
+        "ANALYSES: ndvi (vegetation health), ndwi and mndwi (water), flood (water extent with severity "
+        "classes), lisa (spatial anomalies in vegetation). Questions about analyses already run are "
+        "answered from stored results with query_database.\n\n"
+        f"RULES:\n{numbered}\n\n"
+        f"{SKILLS_GUIDE}\n{registry.index()}\n"
+    )
+
+
+SYSTEM_PROMPT = build_system_prompt(default_registry())
 
 
 # The coverage facts get_job_status passes to the model (core.coverage writes them).
@@ -422,6 +481,37 @@ class ToolInvocation:
     name: str
     args: Dict[str, Any]
     result: Dict[str, Any]
+    ms: Optional[int] = None  # wall time of the handler
+
+
+def tool_source(name: str) -> str:
+    """Where a tool's answer comes from, for the trace: the SQL gate of the data agent, the skills, or this code."""
+    if name == "query_database":
+        return "data_agent_sql"
+    if name in SKILL_TOOLS:
+        return "skills"
+    return "native"
+
+
+def tool_ok(inv: ToolInvocation) -> bool:
+    result = inv.result or {}
+    if inv.name == "query_database":
+        return result.get("status") == "ok"
+    return "error" not in result
+
+
+_MAX_ARGS_SUMMARY = 160
+
+
+def args_summary(args: Dict[str, Any]) -> str:
+    text = ", ".join(f"{k}={v!r}" for k, v in args.items())
+    return text if len(text) <= _MAX_ARGS_SUMMARY else text[: _MAX_ARGS_SUMMARY - 3] + "..."
+
+
+def trace_entry(inv: ToolInvocation) -> Dict[str, Any]:
+    """One action call as the client sees it: name, source, outcome, latency, arguments in short."""
+    return {"name": inv.name, "source": tool_source(inv.name), "ok": tool_ok(inv),
+            "ms": inv.ms, "args_summary": args_summary(inv.args)}
 
 
 @dataclass
@@ -445,6 +535,9 @@ class _RequestContext:
     needs_user: Optional[str] = None
     # Place lookups made in this request (see _MAX_GEOCODES_PER_REQUEST).
     geocodes: int = 0
+    # Skills read in this request: "name" (L2) or "name/references/file.md" (L3), in order.
+    skills_loaded: List[str] = field(default_factory=list)
+    response_mode: str = "text"
 
 
 @dataclass
@@ -456,10 +549,21 @@ class AgentResult:
     model: Optional[str] = None
     error: Optional[str] = None
     query: Optional[Dict[str, Any]] = None  # executed SQL + rows, for the client
+    skills_loaded: List[str] = field(default_factory=list)
+    spoken_text: Optional[str] = None  # response_mode "voice": the reply prepared for speech
+
+    @property
+    def tool_trace(self) -> List[Dict[str, Any]]:
+        """The action calls of the request (skill reads are in skills_loaded)."""
+        return [trace_entry(c) for c in self.tool_calls if c.name not in SKILL_TOOLS]
 
     def to_api_dict(self) -> Dict[str, Any]:
         """Shape consumed by POST /api/chat (see eo_brain.api.main)."""
-        return {"text": self.text, "job_id": self.job_id, "bbox": self.bbox, "query": self.query}
+        return {
+            "text": self.text, "job_id": self.job_id, "bbox": self.bbox, "query": self.query,
+            "skills_loaded": list(self.skills_loaded), "tool_trace": self.tool_trace,
+            "spoken_text": self.spoken_text,
+        }
 
 
 class _AllModelsFailed(RuntimeError):
@@ -477,9 +581,10 @@ class ToolOutcome:
 class ToolExecutor:
     """
     The five tools without a model: validation, geocoding, job creation,
-    session context and the data agent. ``Agent`` adds the model loop on top;
-    the MCP endpoint (eo_brain/mcp/server.py) calls ``call_tool`` directly, so
-    a client that brings its own model goes through the same code.
+    session context and the data agent, plus the two read-only skill tools.
+    ``Agent`` adds the model loop on top; the MCP endpoint
+    (eo_brain/mcp/server.py) calls ``call_tool`` directly for the five, so a
+    client that brings its own model goes through the same code.
     """
 
     def __init__(
@@ -490,18 +595,22 @@ class ToolExecutor:
         sessions: Optional[SessionStore] = None,
         clock: Callable[[], datetime] = utc_now,
         data_agent: Any = None,
+        skills: Optional[SkillRegistry] = None,
     ):
         self.job_repo = job_repo
         self.geocode = geocode
         self.sessions = sessions if sessions is not None else session_store
         self.clock = clock
         self.data_agent = data_agent
+        self.skills = skills if skills is not None else default_registry()
         self._dispatch: Dict[str, Callable[..., Dict[str, Any]]] = {
             "launch_analysis": self._launch_analysis,
             "get_job_status": self._get_job_status,
             "list_capabilities": self._list_capabilities,
             "rerun_with_different_algorithm": self._rerun_with_different_algorithm,
             "query_database": self._query_database,
+            "load_skill": self._load_skill,
+            "read_skill_reference": self._read_skill_reference,
         }
 
     # -- Tool implementations --
@@ -817,6 +926,36 @@ class ToolExecutor:
             ctx.last_query = result
         return result.to_tool_response()
 
+    # -- Skills (read-only) --
+
+    def _load_skill(self, ctx: _RequestContext, name: str) -> Dict[str, Any]:
+        try:
+            doc = self.skills.load(name)
+        except SkillError as e:
+            return {"error": str(e)}
+        if doc.name not in ctx.skills_loaded:
+            ctx.skills_loaded.append(doc.name)
+        return {
+            "skill": doc.name, "level": "L2", "instructions": doc.body,
+            "references": list(doc.references),
+            "note": (
+                "Follow these instructions for this request. Call read_skill_reference with one of "
+                "the references only if the instructions are not enough."
+                if doc.references else "Follow these instructions for this request."
+            ),
+        }
+
+    def _read_skill_reference(self, ctx: _RequestContext, skill_name: str, reference: str) -> Dict[str, Any]:
+        try:
+            ref = self.skills.reference_name(skill_name, reference)
+            content = self.skills.read_reference(skill_name, ref)
+        except SkillError as e:
+            return {"error": str(e)}
+        loaded = f"{skill_name.strip()}/{ref}"
+        if loaded not in ctx.skills_loaded:
+            ctx.skills_loaded.append(loaded)
+        return {"skill": skill_name.strip(), "reference": ref, "level": "L3", "content": content}
+
     # -- Dispatch --
 
     def _execute_tool_call(
@@ -834,6 +973,7 @@ class ToolExecutor:
             }
             ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=blocked))
             return blocked
+        started = time.perf_counter()
         if not handler:
             logger.error(f"Unknown tool function: {fn_name}")
             result: Dict[str, Any] = {"error": f"Unknown function: {fn_name}"}
@@ -850,7 +990,8 @@ class ToolExecutor:
                 result = {"error": f"Internal error in {fn_name}: {e}"}
         if fn_name in JOB_TOOLS and result.get("needs_user"):
             ctx.needs_user = str(result.get("error", ""))
-        ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=result))
+        ms = round((time.perf_counter() - started) * 1000)
+        ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=result, ms=ms))
         return result
 
     def call_tool(self, name: str, args: Dict[str, Any], *, session_id: str) -> ToolOutcome:
@@ -878,20 +1019,23 @@ class Agent(ToolExecutor):
         clock: Callable[[], datetime] = utc_now,
         sleep: Callable[[float], None] = time.sleep,
         max_tool_rounds: int = _MAX_TOOL_ROUNDS,
+        max_action_rounds: int = _MAX_ACTION_ROUNDS,
         max_retries: int = _MAX_RETRIES,
         backoff_base_sec: float = _BACKOFF_BASE_SEC,
         system_prompt: str = SYSTEM_PROMPT,
-        tools: Sequence[ToolSpec] = tuple(TOOL_SPECS),
+        tools: Sequence[ToolSpec] = tuple(AGENT_TOOL_SPECS),
         data_agent: Any = None,
+        skills: Optional[SkillRegistry] = None,
     ):
         if not models:
             raise ValueError("At least one model id is required")
         super().__init__(job_repo=job_repo, geocode=geocode, sessions=sessions, clock=clock,
-                         data_agent=data_agent)
+                         data_agent=data_agent, skills=skills)
         self.provider = provider
         self.models = list(models)
         self.sleep = sleep
         self.max_tool_rounds = max_tool_rounds
+        self.max_action_rounds = max_action_rounds
         self.max_retries = max_retries
         self.backoff_base_sec = backoff_base_sec
         self.system_prompt = system_prompt
@@ -925,13 +1069,32 @@ class Agent(ToolExecutor):
 
     # -- Loop --
 
+    def _voice_block(self) -> str:
+        """Voice mode: the voice skill's instructions, given up front (no extra model round)."""
+        doc = self.skills.load(VOICE_SKILL)
+        return (
+            f"RESPONSE MODE: voice. Your reply will be read aloud. Skill {doc.name} is already "
+            f"loaded:\n{doc.body}"
+        )
+
+    def _system_prompt_for(self, ctx: _RequestContext) -> str:
+        """The static prompt first (cacheable), then the request's own parts: voice mode, today."""
+        parts = [self.system_prompt.rstrip("\n")]
+        if ctx.response_mode == "voice":
+            parts.append(self._voice_block())
+        parts.append(today_line(self._now(ctx)))
+        return "\n\n".join(parts)
+
     def _run_tool_loop(self, model: str, message: str, ctx: _RequestContext) -> str:
         """
         Ask the model, execute any tool calls, feed results back; repeat until
-        the model answers with text or the round cap is hit.
+        the model answers with text or a cap is hit: ``max_tool_rounds`` model
+        rounds in all, ``max_action_rounds`` of them with an action call (a
+        round that only reads skills does not count against that one).
         """
         messages: List[Message] = [UserMessage(text=message)]
-        system_prompt = f"{self.system_prompt}\n{today_line(self._now(ctx))}"
+        system_prompt = self._system_prompt_for(ctx)
+        action_rounds = 0
 
         for _ in range(self.max_tool_rounds):
             turn = self.provider.generate(
@@ -952,6 +1115,10 @@ class Agent(ToolExecutor):
             ]
             messages.append(turn)
             messages.append(ToolResults(results=results))
+            if any(call.name not in SKILL_TOOLS for call in turn.tool_calls):
+                action_rounds += 1
+                if action_rounds >= self.max_action_rounds:
+                    break
 
         logger.warning("Exceeded max tool call rounds")
         if ctx.needs_user is not None and not ctx.created_jobs:
@@ -1000,20 +1167,28 @@ class Agent(ToolExecutor):
     def _has_side_effects(ctx: _RequestContext) -> bool:
         return bool(ctx.created_jobs) and ctx.last_launch is not None
 
-    def run(self, message: str, session_id: str) -> AgentResult:
+    def run(self, message: str, session_id: str, *, response_mode: str = "text") -> AgentResult:
         """
         Process a user message. Each request is stateless towards the model
         (no conversation history is sent) to avoid poisoning from partial
         tool-call artifacts in history. Session context (last_location,
         last_algorithm) is kept server-side for "same area" follow-ups via
         rerun_with_different_algorithm.
+
+        ``response_mode="voice"``: the reply will be spoken. The voice skill is
+        put in the system prompt, and ``spoken_text`` holds the reply without
+        markdown, URLs, IDs or SQL, cut at a sentence end.
         """
+        if response_mode not in RESPONSE_MODES:
+            raise ValueError(f"response_mode must be one of {RESPONSE_MODES}, not {response_mode!r}")
         message = sanitize_input(message)
         if not message.strip():
             return AgentResult(text="Please enter a message.")
 
         self.sessions.get_or_create(session_id)
-        ctx = _RequestContext(session_id=session_id, now=self.clock())
+        ctx = _RequestContext(session_id=session_id, now=self.clock(), response_mode=response_mode)
+        if response_mode == "voice":
+            ctx.skills_loaded.append(VOICE_SKILL)
         note = self._pending_note(session_id)
         model_message = f"{note}\n\nUser message: {message}" if note else message
 
@@ -1021,7 +1196,8 @@ class Agent(ToolExecutor):
             reply_text, model = self._call_with_fallback(model_message, ctx)
         except _AllModelsFailed as e:
             logger.error("All models exhausted", exc_info=True)
-            return AgentResult(text=_UNAVAILABLE_TEXT, tool_calls=ctx.trace, error=str(e))
+            return AgentResult(text=_UNAVAILABLE_TEXT, tool_calls=ctx.trace, error=str(e),
+                               skills_loaded=list(ctx.skills_loaded))
 
         job_id = ctx.created_jobs[-1] if ctx.created_jobs else None
         if job_id:
@@ -1042,13 +1218,14 @@ class Agent(ToolExecutor):
                 logger.warning("Could not read back job bbox", exc_info=True)
 
         query = ctx.last_query.to_api_payload() if ctx.last_query is not None else None
+        spoken = prepare_spoken_text(reply_text) if response_mode == "voice" else None
         return AgentResult(
             text=reply_text, job_id=job_id, bbox=bbox, tool_calls=ctx.trace, model=model,
-            query=query,
+            query=query, skills_loaded=list(ctx.skills_loaded), spoken_text=spoken,
         )
 
-    def chat(self, message: str, session_id: str) -> Dict[str, Any]:
-        return self.run(message, session_id).to_api_dict()
+    def chat(self, message: str, session_id: str, *, response_mode: str = "text") -> Dict[str, Any]:
+        return self.run(message, session_id, response_mode=response_mode).to_api_dict()
 
 
 # -- Default (production) agent, built lazily on first use --
@@ -1116,9 +1293,9 @@ def get_default_tools() -> ToolExecutor:
         return _default_tools
 
 
-def chat(message: str, session_id: str) -> dict:
-    """Entry point used by POST /api/chat. Returns text + optional job_id + bbox."""
+def chat(message: str, session_id: str, *, response_mode: str = "text") -> dict:
+    """Entry point used by POST /api/chat: AgentResult.to_api_dict()."""
     agent = get_default_agent()
     if agent is None:
-        return {"text": _NOT_CONFIGURED_TEXT, "job_id": None, "bbox": None, "query": None}
-    return agent.chat(message, session_id)
+        return AgentResult(text=_NOT_CONFIGURED_TEXT).to_api_dict()
+    return agent.chat(message, session_id, response_mode=response_mode)
