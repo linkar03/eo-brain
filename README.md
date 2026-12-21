@@ -39,7 +39,7 @@ follow-up answered by the data agent with its SQL and rows.*
 
 "Right values" is column-subset accuracy. The stricter comparison, the method and what the
 misses are: [Model-quality results](#model-quality-results). The suites have grown since that
-run, to 63 tool cases and 37 SQL cases. CI runs over 850 backend tests and over 110 frontend
+run, to 73 tool cases and 37 SQL cases. CI runs over 1,400 backend tests and over 110 frontend
 tests on every push.
 
 To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
@@ -53,7 +53,7 @@ To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
 - [Radiometry: from pixel values to reflectance](#radiometry-from-pixel-values-to-reflectance)
 - [Index values: how much green, how much water](#index-values-how-much-green-how-much-water)
 - [Flood and LISA: zones and areas](#flood-and-lisa-zones-and-areas)
-- [Voice input: the gesture](#voice-input-the-gesture)
+- [The web app: voice and keyboard](#the-web-app-voice-and-keyboard)
 - [Voice and streaming endpoints](#voice-and-streaming-endpoints)
 - [The deterministic boundary](#the-deterministic-boundary)
 - [The data agent and its isolation model](#the-data-agent-and-its-isolation-model)
@@ -81,24 +81,16 @@ To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
 - **Processing:** lazy Dask/xarray pipelines, so large areas do not load into memory at once. Scenes are chosen by what their pixel mask shows over the area, not by their tile-level cloud cover, and every result states how much of the area it covers (see [Scenes and coverage](#scenes-and-coverage)). Pixel values become surface reflectance scene by scene, with a rule declared per provider and recorded in the result (see [Radiometry](#radiometry-from-pixel-values-to-reflectance)).
 - **Index values:** for every completed `ndvi`, `ndwi` and `mndwi` analysis, how its values are spread over the covered area is stored in intervals 0.01 wide, so the data agent answers "how much green" or "how much water" as a sum over a threshold (see [Index values](#index-values-how-much-green-how-much-water)).
 - **Outputs:** Cloud-Optimised GeoTIFFs served as XYZ tiles and a preview image (`/tiles/...`), and alert polygons stored in PostGIS and served as vector tiles or GeoJSON (`/vectors/...`). A tile or preview requested without `colormap` is drawn with the colormap of the algorithm that produced the raster, the same one the job's `tile_url` names (`ndvi`; `water` for NDWI and MNDWI; `flood`; `severity` for LISA).
-- **Frontend:** React, MapLibre and a chat panel. Basemaps: OpenStreetMap (default) and Esri World Imagery (opt-in, see [Third-party services and data](#third-party-services-and-data)).
-- **Voice input (optional):** a microphone button next to the chat box dictates the request with the browser's own speech recognition (Web Speech API, `frontend/src/hooks/useSpeechInput.ts`). It appears only in browsers that have the API.
-  - **The words go into the text box, never straight to the agent.** Interim words show while you speak; you read the text, correct it if needed, and send it with the Send button or Enter. This is deliberate. The agent only ever receives text that you could see and edit, and that then goes through the same deterministic code as typed text (see [The deterministic boundary](#the-deterministic-boundary)). A speech recogniser is one more model, and a mis-heard place name must not launch an analysis by itself.
-  - Language: an explicit IT / EN choice next to the microphone (`it-IT`, `en-US`). The default is English when the browser's language is English, and Italian otherwise, as in the orchestrator.
-  - **Push-to-talk is the main gesture.** Hold the microphone (mouse, touch, or Space / Enter while the button has focus): it listens for as long as you hold it, pauses included, and stops when you let go, keeping every word. Dictation is added after the text already in the box, separated by a space.
-  - **A short press is hands-free.** Released within 300 ms, the press starts listening that goes on until you press the microphone again. It does not stop on a pause, but it stops by itself after 10 seconds without a recognised word, and after 2 minutes in any case, keeping the words.
-  - The line under the box names the mode in use and how to end it: "Push-to-talk (Italian): listening while you hold. Release to stop." or "Hands-free (Italian): listening until you press the microphone again; it stops by itself after 10 seconds of silence." A safety stop says why it stopped.
-  - Browsers end a recognition session by themselves (after silence, or after some time). While you still hold, or hands-free is on, a new session starts at once and its words are appended. Nothing is written twice. If the browser keeps ending sessions as soon as they start, listening gives up with a message.
-  - Typing in the box while it listens stops listening at once and drops what was not yet transcribed, so the box keeps exactly what you see and the recogniser never overwrites your typing. Sending, closing the chat or changing the language also stops it.
-  - Listening shows a stop icon on the pressed button. Each failure the browser reports gets a short message under the box: microphone permission denied, no microphone, network error, language not supported, interrupted.
-  - How the edge cases are handled (the pointer leaving the button, the window losing focus, a cancelled touch, the permission prompt on first use): [Voice input: the gesture](#voice-input-the-gesture).
-  - Where the audio goes and which browsers support it: [Speech recognition](#speech-recognition-in-the-browser-voice-input-only).
+- **Frontend:** a full-screen MapLibre map (React) with everything else floating over it: a chat drawer, a drawer for layers and stored analyses, and a voice button. Basemaps: OpenStreetMap (default) and Esri World Imagery (opt-in, see [Third-party services and data](#third-party-services-and-data)).
+  - **Under every reply** an inspector shows how it was produced: the skills read, each tool call with its source (MCP Toolbox, the SQL gate, STAC) and its time, the model, and the query with its rows.
+  - **Stored analyses** are listed with place, period and coverage; a click puts one back on the map. Removing a layer from the map does not delete the analysis.
+- **Voice (optional):** hold Space and talk; the reply to a spoken request is also spoken. Speech goes through this API to Gemini models (see [The web app: voice and keyboard](#the-web-app-voice-and-keyboard)). Without speech models in `.env` the button is off and says so; everything else works.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    UI["Frontend<br/>React + MapLibre<br/>AgentChat"] -->|POST /api/chat| API["FastAPI<br/>eo_brain/api/main.py"]
+    UI["Frontend<br/>React + MapLibre<br/>map, chat, voice"] -->|POST /api/chat/stream<br/>/api/transcribe, /api/tts| API["FastAPI<br/>eo_brain/api/main.py"]
     API --> ORCH["Orchestrator agent<br/>eo_brain/agent/brain.py"]
     ORCH <-->|LLMProvider seam| LLM[("Gemini<br/>or scripted replay")]
 
@@ -339,37 +331,35 @@ Neither is enforced by code, and no eval scores column names or the text of a re
 
 **`flood` measures water seen in the period, not a flood.** Its severity comes from the highest water index of each pixel over the window (MNDWI, or NDWI when the scenes have no SWIR band): watch above 0, suspect above 0.2, alert above 0.35 (`FloodConfig`). Sea, lakes and rivers count as water, and there is no baseline period to compare with. The view comment and the orchestrator's rule say so; the analysis itself is unchanged (see [Limitations](#limitations)).
 
-## Voice input: the gesture
+## The web app: voice and keyboard
 
-The rules live in a pure state machine (`frontend/src/hooks/micGesture.ts`), and the hook (`useSpeechInput.ts`) carries them out.
-
-| Situation | What happens |
+| Key | What it does |
 |---|---|
-| Press | Listening starts at once, before the gesture is decided, so no word is lost. |
-| Released before 300 ms | A tap: listening goes on hands-free until the next press. |
-| Held 300 ms or longer | Push-to-talk: listening goes on through pauses and stops on release, keeping the words. |
-| Keyboard | Space or Enter on the focused button: holding is push-to-talk, a short press is a tap. Key repeat is ignored. |
-| Pointer leaves the button while held | Not a release. The button captures the pointer, so letting go anywhere stops. |
-| Window loses focus, or the button loses focus during a key hold | Stops, keeping the words: the release would never arrive. Window focus loss also stops hands-free listening. (Before the recogniser has started, see the permission prompt below.) |
-| Touch cancelled by the browser | Stops a press or a hold, keeping the words. (Same exception before the start.) |
-| Tab hidden | Always stops. |
-| Click with no press of its own (assistive technology, voice control) | A tap. The click a browser sends within 1 s of a pointer or key gesture is ignored. |
-| Hands-free safety stops | 10 s without a recognised word, or 2 minutes in all. The line under the box says which. They do not apply to a hold, except one whose release may have gone to the permission prompt (below). |
-| Typing, sending, closing the chat, changing the language | Stops (typing drops what was not yet transcribed). Unmounting aborts. |
+| Space, held | Talk while you hold; release to send. Under 0.4 s it counts as a slip and is dropped. |
+| Enter, outside a text box | Start talking, and again to stop. It also stops by itself after 2.5 s of silence, or after 8 s without a word. With "Auto-send voice" off and a draft in the box, it sends the draft. |
+| Esc | Cancel the recording or its transcription; otherwise silence the voice. |
+| M / C / L | Mute the voice / open the chat / open layers and history. |
 
-**The permission prompt on first use.** The first press makes the browser ask for the microphone, and the recogniser reports `start` only after the user answers. The prompt can take the pointer (a touch is cancelled), the focus (the window loses it) or the release.
+- The round button at the bottom does what Enter does, for touch and mouse. Any recording ends after 60 s.
+- Starting to talk silences a reply that is being read.
+- Space and Enter keep their usual meaning in a text box and on a focused button or link. No shortcut fires together with Ctrl, Alt or Meta.
+- **A typed request is answered in text, a spoken one also aloud.** When the job of a spoken request ends, one sentence says that the map is ready, and the coverage if it is low. "Ascolta" under a reply reads that one.
+- **"Auto-send voice"** (settings, on by default) sends the transcript as soon as it is ready. Off, the transcript goes into the text box, to read and correct first.
+- Settings also hold the voice, the speech-to-text model and language, the state of each service and the list of skills. They are kept in the browser (`localStorage`).
 
-- An interruption **before** `start` does not stop: no audio is captured yet, and the prompt is the usual cause. The press turns hands-free. Once allowed, it listens with the hands-free safety stops, and the next press stops it. If the user denies, the permission message is shown.
-- A press whose `start` came more than 800 ms after it is treated as unconfirmed: its release still stops it, but if the release never arrives, the hands-free safety stops apply.
-- The silence count starts with the recogniser, so time spent on the prompt is not taken as silence. The 2-minute limit counts from the moment listening turns hands-free, so a recogniser that never starts still ends.
+### NDVI or NDWI: the app asks
 
-Either way, the microphone does not stay open because the prompt took the release.
+Spelt out in Italian, "NDVI" and "NDWI" sound almost the same, and speech-to-text confuses them. A wrong index is a different analysis, with no error to notice. So a **dictated** request that names one of the two only by its acronym starts nothing. The agent asks "vegetation or water?", two words that do not sound alike, and the app shows a button for each.
 
-**Threshold.** 300 ms separates a tap from a hold. A deliberate tap is a fraction of that, and holding to say even one word takes longer. Listening starts on the press, so the threshold costs no words either way: it only decides what the release does.
+- **The check is code, not a prompt** (`eo_brain/agent/index_choice.py`): the launch is refused until the user has said which one, and the model cannot skip it. The place and the period of the request are kept for the answer.
+- Saying the word in the first place ("la vegetazione di Pisa", "NDWI, the water in Pisa") launches at once. Typed text and the other analyses are never asked about.
+- The answer has to be the word. A dictated answer that is again an acronym is asked again, except a clear "NDWI".
+- Why not a better prompt: on 2026-12-21, with synthetic Italian speech, `gemini-transcribe-1` wrote NDVI for 3 of 4 clips that spelt out NDWI, and never the reverse (4 clips of NDVI). Adding a hint about the two spellings to the prompt changed nothing.
+- A one-word "Acqua." came back as "agua" or in Devanagari in the same tests. The transcription step corrects the first and passes the second to the next model.
 
 ## Voice and streaming endpoints
 
-The API can also transcribe speech, speak a reply and stream a chat turn, with Gemini models. **The web app does not use these endpoints yet**: its microphone is still the browser's own recogniser, described above.
+The API transcribes speech, speaks a reply and streams a chat turn, with Gemini models. The web app uses all four endpoints; any other client can.
 
 | Endpoint | What it does |
 |---|---|
@@ -383,7 +373,7 @@ The API can also transcribe speech, speak a reply and stream a chat turn, with G
 - The prompt carries a glossary of the app's terms, and code writes the acronyms in one form afterwards ("n d v i" becomes `NDVI`, "sentinel due" becomes `Sentinel-2`, a cut "NDW" becomes `NDWI`).
 - The model is told to answer `[silence]` when nobody speaks, and that answer becomes an empty text. On 2026-12-21 `gemini-3.5-transcribe` and `gemini-transcribe-1` returned nothing on two seconds of silence and of noise. Other models may invent speech: `scripts/check_models.py` tests a model on silence.
 - `gemini-4-*` models are never used here, whatever `.env` says, because they invent speech on silence.
-- The text goes back to the client. It is not sent to the agent.
+- The text goes back to the client. The endpoint does not send it to the agent.
 
 **Speech** (`eo_brain/api/tts.py`).
 
@@ -399,10 +389,12 @@ Both try the configured model, then the fallback. A model that answers 429 is tr
 | `skill` | A skill (`L2`) or one of its references (`L3`) was read | `name`, `level`, and `reference` for `L3` |
 | `tool` | An action tool answered | `name`, `source`, `ok`, `ms` |
 | `ui` | A job was launched or a stored analysis was loaded: the map can move now | `job_id`, `bbox`, `load_layer` (tile URLs of a stored analysis, `null` for a new job) |
-| `done` | Last line | the `/api/chat` reply: `text`, `job_id`, `bbox`, `query`, `session_id`, plus `spoken_text`, `skills_loaded`, `tool_trace`, `model` |
+| `done` | Last line | the `/api/chat` reply: `text`, `job_id`, `bbox`, `query`, `session_id`, plus `spoken_text`, `skills_loaded`, `tool_trace`, `model`, `clarify` |
 | `error` | Last line, instead of `done` | `detail` |
 
-A launched job starts when its row is written, not when the model has finished its reply, and it runs to the end if the client disconnects. `POST /api/chat` and the stream accept `response_mode: "voice"`: the reply is worded for listening, and `spoken_text` holds it without markup, ready for `/api/tts`.
+A launched job starts when its row is written, not when the model has finished its reply, and it runs to the end if the client disconnects. `POST /api/chat` and the stream accept `response_mode: "voice"`: the reply is worded for listening, and `spoken_text` holds it without markup, ready for `/api/tts`. They also accept `input_mode: "voice"`, for a message that was dictated: only then does the agent ask [NDVI or NDWI](#ndvi-or-ndwi-the-app-asks), and `clarify` in the reply names the options (`{"kind": "index", "heard": "ndvi", "options": ["ndvi", "ndwi"]}`).
+
+`GET /jobs` lists the latest jobs (`?limit=`, up to 100, and `?status=`) with place, period, bounding box and coverage.
 
 ## The deterministic boundary
 
@@ -762,17 +754,7 @@ The app depends on the external services below, each under its own terms. The co
   - The same summary forbids systematically harvesting or redistributing basemap tiles. The layer's licence information says it "is not intended to be used to export tiles for offline" use.
   - Attribution: Esri's [attribution requirements](https://developers.arcgis.com/documentation/esri-and-data-attribution/interactive-maps/) ask for "Powered by Esri" and the names of the data providers, always visible on the map. For MapLibre they say to read the names from the service's `copyrightText`. The map does both (`frontend/src/components/Map.tsx`): it reads `copyrightText` the first time the Esri layer is shown, and shows the text read on 2026-11-26 if that request fails.
 
-### Speech recognition (in the browser, voice input only)
-
-The web app sends no audio anywhere itself (the API's own [voice endpoints](#voice-and-streaming-endpoints) do, when a client calls them): it asks the browser's `SpeechRecognition` for text, and the browser decides where the recognition runs. MDN: "On some browsers, speech recognition uses a server-based recognition engine by default. Your audio is sent to a web service for recognition processing" ([SpeechRecognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition), [Using the Web Speech API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Speech_API/Using_the_Web_Speech_API); read 2026-11-27).
-
-- **Chrome sends the audio to Google.** Chromium's network annotation for this request says: "Audio is sent to Google's servers (upstream) and text is returned (downstream)", to `https://www.google.com/speech-api/full-duplex/v1` ([source](https://chromium.googlesource.com/chromium/src/+/main/content/browser/speech/network_speech_recognition_engine_impl.cc)). The microphone permission is asked per site.
-- **Edge:** Microsoft's [SpeechRecognition page](https://learn.microsoft.com/en-us/microsoft-edge/web-ai/speech-recognition-api) (updated 2026-11-23) describes only Edge's on-device model, available in Edge Canary or Dev behind a flag. It does not say where stable Edge sends the audio by default.
-- **Other browsers**, per MDN's [compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/SpeechRecognition.json): Safari 14.1 and later expose the API with the `webkit` prefix. Firefox 160 (released 2026-11-10) added recognition on desktop, on-device only: "Recognition is not supported on Android, and neither is remote (cloud) recognition" ([release notes](https://developer.mozilla.org/en-US/docs/Mozilla/Firefox/Releases/160)). Neither has been tried with this app.
-- **On-device recognition is not used.** The API has an opt-in for it (`processLocally`, with `SpeechRecognition.available()` and `install()`; Chrome 139+ desktop, Firefox 160+ desktop). The app leaves it out, because a site cannot simply use it when it is there:
-  - `available()` reports a language pack as `downloadable` until the site itself has called `install()`, even when the pack is already on the device ([available()](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/available_static)). So "on-device when present, otherwise the default" cannot be detected without installing.
-  - `install()` downloads a language pack, about 60 MB per language on Chrome desktop ([Chromium intent to ship](https://groups.google.com/a/chromium.org/g/blink-dev/c/VNOok2dbmHM)), and needs a user gesture ([install()](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/install_static)). Starting that from the microphone button would be a surprising side effect. Doing it properly needs its own opt-in control and download states.
-  - Support is uneven: not on Chrome for Android or Safari, and in Edge only Canary or Dev behind a flag.
+### Geocoding (called by the API server)
 
 - **Nominatim** (`nominatim.openstreetmap.org`, through geopy) turns the place named in a chat request into a bounding box.
   - Terms: the [Nominatim usage policy](https://operations.osmfoundation.org/policies/nominatim/). It sets "an absolute maximum of 1 request per second".
@@ -809,7 +791,8 @@ The web app sends no audio anywhere itself (the API's own [voice endpoints](#voi
     - the chat messages;
     - the orchestrator's tool results, including geocoded places, job status and the rows the data agent returned;
     - the data agent's prompt, generated from the database comments on the views and columns;
-    - the audio posted to `/api/transcribe` and the text posted to `/api/tts`.
+    - the audio posted to `/api/transcribe` and the text posted to `/api/tts`: in the web app, what you say while the voice button is on, and the replies read aloud.
+  - The web app records only while you hold Space or the voice button is on. The API does not store or log the audio or its transcript; a transcript sent as a request is then a chat message like a typed one.
 
 ## Tests
 
@@ -857,8 +840,9 @@ These need no network, no database and no LLM. They cover:
   - the skills as resources, in both eras (`tests/test_skills.py`);
 - the analytics catalog (`tests/test_toolbox_client.py`): the rules of `mcp-toolbox/tools.yaml` (read-only annotations, agent views only, no geometry out, every `LIMIT` a parameter capped at 100), the chat tool spec against it, argument checks, the MCP client against a stand-in Toolbox over HTTP (headers, errors, SSE, timeouts, the availability cache, ID tokens), the fallback to the in-process executor, `run_catalog_query` and `load_existing_analysis` in the chat and over `/mcp`;
 - the enterprise pack (`tests/test_adk_structure.py`), read as source without `google-adk`: what `enterprise/adk_agent/agent.py` exports and wires, the skill folders it loads, the callbacks' parameter names, and the Cloud Run manifests in `deploy/gcp/`;
+- the question NDVI or NDWI (`tests/test_index_choice.py`): which dictated requests are asked, what counts as an answer, place names that contain the words, the answer that keeps place and period, typed text and `/mcp` never asked;
 - the voice endpoints without HTTP, on a stand-in for the Gemini client:
-  - speech-to-text (`tests/test_stt.py`): the prompt and its glossary, the audio types and the size cap, the fallback and the 10-minute cooldown after a 429, `gemini-4-*` refused, silence giving an empty text, the spelling of the acronyms and the ordinary words that must not change;
+  - speech-to-text (`tests/test_stt.py`): the prompt and its glossary, the audio types and the size cap, the fallback and the 10-minute cooldown after a 429, `gemini-4-*` refused, silence giving an empty text, a transcript in another alphabet passed to the next model, the spelling of the acronyms and the ordinary words that must not change;
   - text-to-speech (`tests/test_tts.py`): chunks in order, a WAV header removed, the first-chunk rule, the cache, a stream the client abandons;
   - the chat stream and the status (`tests/test_chat_stream.py`): the events of a request and their order, an event delivered while the agent is still working, a job started once and even when the client has gone, each state of `/api/status`.
 
@@ -868,7 +852,7 @@ python -m pytest -q tests/test_agent_*.py tests/test_evals.py \
     tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py \
     tests/test_mcp_server.py tests/test_skills.py \
     tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py \
-    tests/test_stt.py tests/test_tts.py tests/test_chat_stream.py
+    tests/test_stt.py tests/test_tts.py tests/test_chat_stream.py tests/test_index_choice.py
 ```
 
 One test in `tests/test_scenes.py` and one in `tests/test_distribution.py` need pyproj (in `requirements.txt`) and are skipped without it; the original suite below runs them.
@@ -934,32 +918,14 @@ They need no network and no database, and CI runs them on Python 3.11 with `requ
 
 ### Frontend tests
 
-The voice input is tested with Vitest in a simulated DOM (happy-dom) with fake timers, and a scripted stand-in for the browser's `SpeechRecognition` (`frontend/src/test/speech.tsx`). Nothing is recognised: the tests fire the events a browser would fire. They cover:
+Vitest, in a simulated DOM (happy-dom) with fake timers. The browser's audio and the API are stand-ins (`frontend/src/test/fakes.tsx`): nothing is recorded, transcribed or played. They cover:
 
-- the gesture state machine (`src/hooks/micGesture.test.ts`): tap versus hold at the threshold, a second press, key repeat, interruptions before and after the recogniser starts, a hidden page, a late start after the permission prompt, a click with no press;
-- the hook (`src/hooks/useSpeechInput.test.tsx`):
-  - an unsupported browser, and the prefixed and unprefixed constructors;
-  - push-to-talk through long pauses, and the transparent restart when the browser ends a session while held, with no word repeated; giving up when every restart ends at once;
-  - hands-free: the next press stops it, the silence and maximum-length stops, restarts with the safety stops still running;
-  - the permission prompt: a late start, a touch cancelled or the focus taken before the start, a recogniser that never starts, a denial;
-  - window blur, hidden page, and the button losing the press;
-  - interim then final text, appended to the text already in the box;
-  - every error code the API defines, and errors after a stop;
-  - cancel, unmount and a language change;
-- the chat (`src/components/AgentChat.test.tsx`):
-  - no microphone and no language choice without the API;
-  - the default language from the browser's;
-  - pointer hold and tap, the click after a pointer gesture, a click from assistive technology, a cancelled touch, a right click, Space and Enter;
-  - the status line naming the mode;
-  - dictated text is edited and sent only on Enter;
-  - typing, sending, closing the chat and unmounting all stop listening;
-  - the message for a denied permission;
-  - the job badge: the completion message with its coverage, the amber partial-coverage state, the failure reason;
-- the agent's reply text (`src/components/agentText.test.tsx`): the little Markdown the model uses (bold, code, bullets) is rendered, asterisks and hyphens that are not markup are left alone, and a reply is never interpreted as HTML;
-- the job link (`src/components/JobLink.test.tsx`, the API stubbed), the `view_url` of the MCP tools:
-  - a job polled while pending and running, then added and flown to as a chat result is, and polling stopped;
-  - an unknown job, a failed job, an API that does not answer at first, an invalid ID, no link;
-  - dismissing the message.
+- recording (`useSmartVoice`): the short press dropped, the silence, no-speech and maximum-length stops, cancel, a denied permission;
+- playback (`useVoiceOutput`): chunks in order, a sample cut between two chunks, stopping;
+- the chat stream and the job polling (`useAgentChat`), with the spoken "map ready" sentence;
+- the shortcuts, the stored settings, and the API client;
+- the voice button, the top bar, the drawers and the history, the inspector and the NDVI / NDWI buttons;
+- the text of a reply, never read as HTML, and the `?job=` links.
 
 ```bash
 cd frontend
@@ -1188,13 +1154,11 @@ rows; that case passes on both models in the runs above.
   - The frontend container runs the Vite dev server.
   - The API runs with auto-reload, with `backend/eo_brain` mounted from the host.
   - The compose init scripts run only on a fresh volume (see the [Quickstart](#quickstart-docker-compose)).
-- **Voice input depends on the browser.**
-  - It is built for Chrome and Edge. Safari and Firefox 160+ expose the API too, but have not been tried (see [Speech recognition](#speech-recognition-in-the-browser-voice-input-only)). Where the API is missing, the microphone is not shown.
-  - It needs a secure context: HTTPS, or `localhost` ([MDN](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)). On an insecure origin Chrome cannot grant the microphone permission, so recognition "fails to work" there ([Chromium, 2017](https://groups.google.com/a/chromium.org/d/msg/blink-dev/PdGY39MAaeM/LTaCl_f4AQAJ)). The compose URL <http://localhost:5173> qualifies; a LAN address over plain HTTP does not.
-  - In Chrome the audio goes to Google's speech service; the on-device mode is not used.
-  - Recognition quality, place names included, is whatever the browser's recogniser gives. Nothing about it is evaluated: the evals and tests cover typed text, and the frontend tests use a scripted recogniser. You correct the text before sending.
-  - The push-to-talk edge cases (the permission prompt, a cancelled touch, the window losing focus) are handled through the events a browser fires for them (`pointercancel`, `blur`, `visibilitychange`, the recogniser's `start`). They are tested with simulated events, not in real browsers; how each browser's permission prompt actually takes the pointer or the focus has not been checked.
-- **The voice endpoints have no quality figures.** Transcription and speech have been tried on single phrases, not evaluated: there is no word error rate, and no test with accents or background noise. The index names sound alike: on 2026-12-21, on synthetic speech, one phrase with NDWI was transcribed as NDVI. Read the text before it is sent. Like the rest of the API they have no authentication, and each call spends the Gemini key.
+- **Voice needs a recent browser and a secure page.**
+  - It uses `MediaRecorder` and Web Audio, and a secure context: HTTPS, or `localhost` ([MDN](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)). The compose URL <http://localhost:5173> qualifies; a LAN address over plain HTTP does not.
+  - The first press makes the browser ask for the microphone. If you let go of Space to answer, that press records nothing: press again.
+  - Tried in Chromium with a synthetic microphone only. Firefox and Safari, and a real microphone, have not been tried.
+- **The voice endpoints have no quality figures.** Transcription and speech have been tried on single phrases, not evaluated: there is no word error rate, and no test with accents or background noise. NDVI and NDWI are confused often enough that the app [asks which one](#ndvi-or-ndwi-the-app-asks); a mis-heard place name is not caught in the same way, and shows only in the reply and on the map. Turn "Auto-send voice" off to read the text before it is sent. Like the rest of the API they have no authentication, and each call spends the Gemini key.
 - **Builds are not pinned.** The frontend has no lockfile (`package-lock.json` is git-ignored), and `requirements.txt` sets lower bounds only, except for sqlglot. Each build resolves the newest matching versions. This is how two tile endpoints broke: the requirement allowed rio-tiler 6, the image resolved 9.4.14, and the API had changed in 7.0. The third CI job installs the newest versions on every run, so drift of this kind now fails CI instead of the running app.
 
 ## Repository layout
@@ -1209,7 +1173,7 @@ backend/
   eo_brain/db/           schema (jobs, alert polygons, index value intervals, class areas), agent views, agent role, repositories
   evals/                 datasets, runner, scorers, stubs, synthetic seed
   tests/                 offline, DB-backed and original tests (fixtures/db_a27bebf: the SQL files before the class areas, for the upgrade test)
-frontend/                React + MapLibre dashboard and chat (src/api/config.ts: API URL; src/hooks/useSpeechInput.ts and micGesture.ts: voice input; src/components/JobLink.tsx: ?job= links)
+frontend/                React + MapLibre map, chat and voice (src/api: API URL and client; src/hooks: chat stream, recording, playback, shortcuts, settings; src/components/JobLink.tsx: ?job= links)
   Dockerfile             frontend image (Vite dev server)
 docs/images/             the screenshot at the top of this README
 docs/mcp-demo.md         connecting Claude Code and Codex to /mcp, demo prompts

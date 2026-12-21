@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link2, X } from 'lucide-react';
-import type { BBox } from '../types';
+import type { BBox, JobResult } from '../types';
 import { API_BASE } from '../api/config';
-import { JobStatusBadge } from './AgentChat';
+import { FOCUS, GLASS } from '../lib/ui';
+import { JobStatusBadge } from './JobStatusBadge';
 
-// Same cadence and patience as the chat's job polling (AgentChat.tsx).
+// Same cadence and patience as the chat's job polling (useAgentChat).
 const POLL_INTERVAL_MS = 2000;
 const MAX_POLL_ATTEMPTS = 150;
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -22,7 +23,7 @@ type LinkState =
   | { kind: 'error'; message: string };
 
 interface JobLinkProps {
-  onJobCompleted?: (jobId: string, result: any) => void;
+  onJobCompleted?: (jobId: string, result: JobResult | null) => void;
   onFlyTo?: (bbox: BBox) => void;
   /** The page's query string; window.location.search by default. */
   search?: string;
@@ -105,12 +106,12 @@ export function JobLink({ onJobCompleted, onFlyTo, search = window.location.sear
 
   return (
     <div
-      className="absolute top-4 left-1/2 -translate-x-1/2 w-80 max-w-[calc(100%-2rem)] bg-white rounded-lg shadow-lg p-3 z-[1000]"
+      className={`absolute top-28 left-1/2 z-20 w-80 max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-lg p-3 lg:top-16 ${GLASS}`}
       role="status"
       data-job-link={state.kind}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 text-xs font-medium text-gray-700">
+        <span className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
           <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
           Job from link
         </span>
@@ -118,7 +119,7 @@ export function JobLink({ onJobCompleted, onFlyTo, search = window.location.sear
           type="button"
           aria-label="Dismiss"
           onClick={() => setDismissed(true)}
-          className="p-0.5 rounded text-gray-400 hover:text-gray-700"
+          className={`rounded p-0.5 text-slate-300 hover:text-white ${FOCUS}`}
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -131,7 +132,7 @@ export function JobLink({ onJobCompleted, onFlyTo, search = window.location.sear
       )}
       {state.kind === 'failed' && <JobStatusBadge status="failed" progress={0} message={state.message} />}
       {state.kind === 'error' && (
-        <p className="mt-2 rounded-lg p-2 bg-red-50 text-xs text-red-700">{state.message}</p>
+        <p className="mt-2 rounded-lg p-2 bg-red-400/15 text-xs text-red-200">{state.message}</p>
       )}
     </div>
   );

@@ -4,7 +4,15 @@ import type {
   JobResponse,
   JobStatusResponse,
   Provider,
-  Algorithm
+  Algorithm,
+  ChatEvent,
+  ChatStreamRequest,
+  DoneEvent,
+  SkillEvent,
+  StatusResponse,
+  StoredJob,
+  ToolEvent,
+  UiEvent,
 } from '../types';
 import { API_BASE } from './config';
 
@@ -92,17 +100,6 @@ export const apiClient = {
     return data;
   },
 
-  async listJobs(limit = 20): Promise<Array<{
-    job_id: string;
-    status: string;
-    created_at: string;
-    algorithm: string;
-    progress: number;
-  }>> {
-    const { data } = await api.get('/jobs', { params: { limit } });
-    return data;
-  },
-
   async deleteJob(jobId: string): Promise<void> {
     await api.delete(`/jobs/${jobId}`);
   },
@@ -153,5 +150,105 @@ export const apiClient = {
     return error instanceof APIError && error.isRetryable;
   }
 };
+
+// The calls below use fetch: two of them stream or upload, and the rest follow suit.
+
+async function failure(res: Response): Promise<APIError> {
+  let detail: unknown;
+  try {
+    detail = ((await res.json()) as { detail?: unknown }).detail;
+  } catch {
+    // no JSON body
+  }
+  const message = typeof detail === 'string' && detail ? detail
+    : detail ? JSON.stringify(detail) : `HTTP ${res.status}`;
+  return new APIError(message, res.status, res.status >= 500 || res.status === 429);
+}
+
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { signal });
+  if (!res.ok) throw await failure(res);
+  return (await res.json()) as T;
+}
+
+export function getStatus(signal?: AbortSignal): Promise<StatusResponse> {
+  return getJson('/api/status', signal);
+}
+
+export function listJobs(limit: number, status?: string): Promise<StoredJob[]> {
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (status) query.set('status', status);
+  return getJson(`/jobs?${query}`);
+}
+
+export function getJob(jobId: string): Promise<JobStatusResponse> {
+  return getJson(`/jobs/${jobId}`);
+}
+
+export async function transcribe(
+  audio: Blob,
+  { model, lang }: { model?: string; lang?: string } = {},
+  signal?: AbortSignal,
+): Promise<{ text: string; model: string; latency_ms: number }> {
+  const query = new URLSearchParams();
+  if (model) query.set('model', model);
+  if (lang) query.set('lang', lang);
+  const form = new FormData();
+  form.append('audio', audio, 'speech');
+  const res = await fetch(`${API_BASE}/api/transcribe?${query}`, { method: 'POST', body: form, signal });
+  if (!res.ok) throw await failure(res);
+  return res.json();
+}
+
+export interface ChatHandlers {
+  onSkill?: (event: SkillEvent) => void;
+  onTool?: (event: ToolEvent) => void;
+  onUi?: (event: UiEvent) => void;
+}
+
+/** POST /api/chat/stream: reports each NDJSON event, resolves with the closing one. */
+export async function chatStream(
+  request: ChatStreamRequest,
+  handlers: ChatHandlers = {},
+  signal?: AbortSignal,
+): Promise<DoneEvent> {
+  const res = await fetch(`${API_BASE}/api/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+    signal,
+  });
+  if (!res.ok || !res.body) throw await failure(res);
+
+  let done: DoneEvent | null = null;
+  const handle = (line: string) => {
+    if (!line.trim()) return;
+    const event = JSON.parse(line) as ChatEvent;
+    if (event.type === 'skill') handlers.onSkill?.(event);
+    else if (event.type === 'tool') handlers.onTool?.(event);
+    else if (event.type === 'ui') handlers.onUi?.(event);
+    else if (event.type === 'done') done = event;
+    else if (event.type === 'error') throw new APIError(event.detail, res.status, true);
+  };
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();   // keeps a character cut between two chunks
+  let buffer = '';
+  try {
+    for (;;) {
+      const { done: end, value } = await reader.read();
+      buffer += end ? decoder.decode() : decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = end ? '' : lines.pop() ?? '';
+      lines.forEach(handle);
+      if (end) break;
+    }
+  } catch (error) {
+    reader.cancel().catch(() => {});
+    throw error;
+  }
+  if (!done) throw new APIError('The reply ended before it was complete.', res.status, true);
+  return done;
+}
 
 export default apiClient;

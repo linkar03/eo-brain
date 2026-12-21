@@ -17,13 +17,34 @@ body {
   width: 100%;
 }
 
-/* Draw control styling to match app theme */
-.mapbox-gl-draw_ctrl-draw-btn {
-  background-color: white !important;
+/* Overlays end above the attribution, whose height the map reports: it wraps on
+   narrow screens and must never be covered. On narrow screens the drawers also
+   leave room for the orb and the second row of the top bar. */
+.eo-drawer {
+  position: absolute;
+  top: 6.5rem;
+  bottom: calc(var(--eo-attribution, 3rem) + 5.5rem);
 }
 
-.mapbox-gl-draw_ctrl-draw-btn.active {
-  background-color: #3b82f6 !important;
+.eo-orb {
+  bottom: calc(var(--eo-attribution, 3rem) + 0.75rem);
+}
+
+/* Zoom control: under the HUD buttons, and left of the chat drawer when open. */
+.maplibregl-ctrl-top-right {
+  top: 6.5rem;
+  right: var(--eo-right-inset, 0);
+}
+
+@media (min-width: 1024px) {
+  .eo-drawer {
+    top: 4rem;
+    bottom: calc(var(--eo-attribution, 3rem) + 0.5rem);
+  }
+
+  .maplibregl-ctrl-top-right {
+    top: 3.5rem;
+  }
 }
 
 /* Popup styling */

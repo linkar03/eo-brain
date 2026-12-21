@@ -1,11 +1,10 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 // MapLibre 6 ships as ES modules only and, behind a bundler, has to be told where
 // its worker is. Vite's `?worker&url` builds the worker and returns its URL.
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import MapboxDraw from '@mapbox/mapbox-gl-draw';
-import { Square, Trash2, MousePointer } from 'lucide-react';
-import type { BBox, ResultLayer } from '../types';
+import type { BaseLayer, BBox, ResultLayer } from '../types';
 
 interface MapProps {
   center?: [number, number];
@@ -14,6 +13,19 @@ interface MapProps {
   resultLayers: ResultLayer[];
   selectedBBox: BBox | null;
   flyToBBox?: BBox | null;
+  baseLayer: BaseLayer;
+  /** Room left around a flown-to area, for the drawers floating over the map. */
+  padding?: maplibregl.PaddingOptions;
+  onDrawState: (state: { drawing: boolean; hasSelection: boolean }) => void;
+  /** The attribution must stay uncovered; the overlays need to know how tall it is. */
+  onAttributionHeight?: (px: number) => void;
+}
+
+/** The draw commands, run from the HUD. */
+export interface MapHandle {
+  startDrawing(): void;
+  cancelDrawing(): void;
+  clearSelection(): void;
 }
 
 const SEVERITY_COLORS: Record<number, string> = {
@@ -67,13 +79,7 @@ const ESRI_IMAGERY_SERVICE = 'https://server.arcgisonline.com/ArcGIS/rest/servic
 // the first time the layer is shown.
 const ESRI_IMAGERY_COPYRIGHT_FALLBACK = 'Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community';
 
-type BaseLayer = 'osm' | 'esri';
-const DEFAULT_BASE_LAYER: BaseLayer = 'osm';
-const BASE_LAYERS: Record<BaseLayer, { label: string; layerId: string }> = {
-  osm: { label: 'OSM', layerId: 'osm-layer' },
-  esri: { label: 'Esri', layerId: 'esri-imagery-layer' },
-};
-const BASE_LAYER_ORDER: BaseLayer[] = ['osm', 'esri'];
+const BASE_LAYER_IDS: Record<BaseLayer, string> = { osm: 'osm-layer', esri: 'esri-imagery-layer' };
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
@@ -110,19 +116,26 @@ function refreshEsriAttribution(m: maplibregl.Map, signal: AbortSignal): void {
     .catch(() => { /* keep the fallback attribution */ });
 }
 
-export function Map({
+export const Map = forwardRef<MapHandle, MapProps>(function Map({
   center = [12.5, 41.9],
   zoom = 10,
   onBBoxSelected,
   resultLayers,
   selectedBBox,
-  flyToBBox
-}: MapProps) {
+  flyToBBox,
+  baseLayer,
+  padding,
+  onDrawState,
+  onAttributionHeight
+}, ref) {
   const mapContainer = useRef<HTMLDivElement>(null);
   const map = useRef<maplibregl.Map | null>(null);
   const draw = useRef<MapboxDraw | null>(null);
   const [mapLoaded, setMapLoaded] = useState(false);
-  const [baseLayer, setBaseLayer] = useState<BaseLayer>(DEFAULT_BASE_LAYER);
+  const paddingRef = useRef(padding);
+  paddingRef.current = padding;
+  // Layers whose popup handlers are registered: a layer removed and added again keeps them.
+  const popupLayers = useRef(new Set<string>());
   // Set once the Esri metadata request has been started (first time Esri is shown).
   const esriMeta = useRef<AbortController | null>(null);
   const [drawMode, setDrawMode] = useState<DrawMode>('simple_select');
@@ -145,16 +158,16 @@ export function Map({
             attribution: OSM_ATTRIBUTION
           }
         },
-        // Only the default base layer is visible; MapLibre requests no tiles
+        // Only the chosen base layer is visible; MapLibre requests no tiles
         // for a source whose layers are all hidden.
         layers: [
           {
             id: 'esri-imagery-layer', type: 'raster', source: 'esri-imagery',
-            layout: { visibility: DEFAULT_BASE_LAYER === 'esri' ? 'visible' : 'none' }
+            layout: { visibility: baseLayer === 'esri' ? 'visible' : 'none' }
           },
           {
             id: 'osm-layer', type: 'raster', source: 'osm',
-            layout: { visibility: DEFAULT_BASE_LAYER === 'osm' ? 'visible' : 'none' }
+            layout: { visibility: baseLayer === 'osm' ? 'visible' : 'none' }
           }
         ]
       },
@@ -166,14 +179,14 @@ export function Map({
       }
     });
 
-    m.addControl(new maplibregl.NavigationControl(), 'top-left');
+    // Placed under the HUD buttons, clear of the chat drawer (see index.css).
+    m.addControl(new maplibregl.NavigationControl(), 'top-right');
 
-    if (DEFAULT_BASE_LAYER === 'esri') {
-      m.once('load', () => {
-        esriMeta.current = new AbortController();
-        refreshEsriAttribution(m, esriMeta.current.signal);
-      });
-    }
+    const attribution = m.getContainer().querySelector<HTMLElement>('.maplibregl-ctrl-bottom-right');
+    const observer = attribution && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => onAttributionHeight?.(attribution.offsetHeight))
+      : null;
+    if (attribution) observer?.observe(attribution);
 
     const drawCtrl = new MapboxDraw({
       displayControlsDefault: false,
@@ -227,6 +240,8 @@ export function Map({
     map.current = m;
 
     return () => {
+      observer?.disconnect();
+      popupLayers.current.clear();
       esriMeta.current?.abort();
       esriMeta.current = null;
       m.remove();
@@ -244,9 +259,13 @@ export function Map({
 
     map.current.fitBounds(
       [[west, south], [east, north]],
-      { padding: 60, duration: 1500, maxZoom: 14 }
+      { padding: paddingRef.current ?? 60, duration: 1500, maxZoom: 14 }
     );
   }, [flyToBBox, mapLoaded]);
+
+  useEffect(() => {
+    onDrawState({ drawing: drawMode === 'draw_polygon', hasSelection });
+  }, [drawMode, hasSelection, onDrawState]);
 
   const handleDrawComplete = useCallback((features: GeoJSON.Feature[]) => {
     const feature = features[0];
@@ -287,29 +306,30 @@ export function Map({
     setDrawMode('simple_select');
   }, []);
 
-  const cycleBaseLayer = useCallback(() => {
-    if (!map.current) return;
-    const currentIdx = BASE_LAYER_ORDER.indexOf(baseLayer);
-    const newBase = BASE_LAYER_ORDER[(currentIdx + 1) % BASE_LAYER_ORDER.length];
-    setBaseLayer(newBase);
+  useImperativeHandle(ref, () => ({ startDrawing, cancelDrawing, clearSelection }),
+    [startDrawing, cancelDrawing, clearSelection]);
 
-    for (const key of BASE_LAYER_ORDER) {
-      map.current.setLayoutProperty(BASE_LAYERS[key].layerId, 'visibility', key === newBase ? 'visible' : 'none');
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !mapLoaded) return;
+    for (const [key, layerId] of Object.entries(BASE_LAYER_IDS)) {
+      m.setLayoutProperty(layerId, 'visibility', key === baseLayer ? 'visible' : 'none');
     }
-
     // First time Esri is shown: fetch its live attribution (once per map).
-    if (newBase === 'esri' && !esriMeta.current) {
+    if (baseLayer === 'esri' && !esriMeta.current) {
       esriMeta.current = new AbortController();
-      refreshEsriAttribution(map.current, esriMeta.current.signal);
+      refreshEsriAttribution(m, esriMeta.current.signal);
     }
-  }, [baseLayer]);
+  }, [baseLayer, mapLoaded]);
 
   // Sync result layers with map
   useEffect(() => {
     if (!map.current || !mapLoaded) return;
     const m = map.current;
 
-    resultLayers.forEach(layer => {
+    // Each new layer is added on top, and the list has the newest first: going through
+    // it backwards keeps the list's first layer on top also when several arrive at once.
+    [...resultLayers].reverse().forEach(layer => {
       const rasterSourceId = `raster-${layer.id}`;
       const rasterLayerId = `raster-layer-${layer.id}`;
       const vectorSourceId = `vector-${layer.id}`;
@@ -346,30 +366,33 @@ export function Map({
             layout: { visibility: layer.vectorVisible ? 'visible' : 'none' }
           });
 
-          m.on('click', vectorFillId, (e) => {
-            if (!e.features?.length) return;
-            const props = e.features[0].properties;
-            if (!props) return;
-            const severityLabel = { 1: 'Watch', 2: 'Suspect', 3: 'Alert' }[props.severity as number] || '?';
-            const areaHa = ((props.area_m2 as number) / 10000).toFixed(2);
-            const quadrant = props.quadrant as number | null;
-            const qLabel = quadrant === 3 ? 'HL' : quadrant === 4 ? 'LH' : '';
+          if (!popupLayers.current.has(vectorFillId)) {
+            popupLayers.current.add(vectorFillId);
+            m.on('click', vectorFillId, (e) => {
+              if (!e.features?.length) return;
+              const props = e.features[0].properties;
+              if (!props) return;
+              const severityLabel = { 1: 'Watch', 2: 'Suspect', 3: 'Alert' }[props.severity as number] || '?';
+              const areaHa = ((props.area_m2 as number) / 10000).toFixed(2);
+              const quadrant = props.quadrant as number | null;
+              const qLabel = quadrant === 3 ? 'HL' : quadrant === 4 ? 'LH' : '';
 
-            new maplibregl.Popup({ closeButton: true, maxWidth: '220px' })
-              .setLngLat(e.lngLat)
-              .setHTML(`
-                <div class="p-1">
-                  <div class="font-semibold text-gray-900">${severityLabel}</div>
-                  <div class="text-gray-600 text-xs mt-1">Area: ${areaHa} ha</div>
-                  <div class="text-gray-600 text-xs">Algorithm: ${(props.algorithm as string || '').toUpperCase()}</div>
-                  ${qLabel ? `<div class="text-gray-600 text-xs">Quadrant: ${qLabel}</div>` : ''}
-                </div>
-              `)
-              .addTo(m);
-          });
+              new maplibregl.Popup({ closeButton: true, maxWidth: '220px' })
+                .setLngLat(e.lngLat)
+                .setHTML(`
+                  <div class="p-1">
+                    <div class="font-semibold text-gray-900">${severityLabel}</div>
+                    <div class="text-gray-600 text-xs mt-1">Area: ${areaHa} ha</div>
+                    <div class="text-gray-600 text-xs">Algorithm: ${escapeHtml(String(props.algorithm || '').toUpperCase())}</div>
+                    ${qLabel ? `<div class="text-gray-600 text-xs">Quadrant: ${qLabel}</div>` : ''}
+                  </div>
+                `)
+                .addTo(m);
+            });
 
-          m.on('mouseenter', vectorFillId, () => { m.getCanvas().style.cursor = 'pointer'; });
-          m.on('mouseleave', vectorFillId, () => { m.getCanvas().style.cursor = ''; });
+            m.on('mouseenter', vectorFillId, () => { m.getCanvas().style.cursor = 'pointer'; });
+            m.on('mouseleave', vectorFillId, () => { m.getCanvas().style.cursor = ''; });
+          }
         } else {
           m.setLayoutProperty(vectorFillId, 'visibility', layer.vectorVisible ? 'visible' : 'none');
         }
@@ -425,52 +448,7 @@ export function Map({
     }
   }, [selectedBBox, hasSelection]);
 
-  return (
-    <div className="relative h-full w-full">
-      <div ref={mapContainer} className="h-full w-full" />
-
-      <div className="absolute top-3 right-3 z-10 flex flex-col gap-2">
-        <div className="bg-white rounded-lg shadow-md overflow-hidden">
-          <button
-            onClick={drawMode === 'draw_polygon' ? cancelDrawing : startDrawing}
-            className={`p-2.5 flex items-center justify-center transition-colors ${
-              drawMode === 'draw_polygon' ? 'bg-blue-600 text-white' : 'text-gray-700 hover:bg-gray-100'
-            }`}
-            title={drawMode === 'draw_polygon' ? 'Cancel drawing' : 'Draw area'}
-          >
-            {drawMode === 'draw_polygon' ? <MousePointer className="w-5 h-5" /> : <Square className="w-5 h-5" />}
-          </button>
-
-          {hasSelection && (
-            <button
-              onClick={clearSelection}
-              className="p-2.5 flex items-center justify-center text-gray-700 hover:bg-gray-100 border-t border-gray-200"
-              title="Clear selection"
-            >
-              <Trash2 className="w-5 h-5" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="absolute top-3 left-12 z-10">
-        <button
-          onClick={cycleBaseLayer}
-          className="bg-white px-3 py-1.5 rounded-lg shadow-md text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
-        >
-          {BASE_LAYERS[baseLayer].label}
-        </button>
-      </div>
-
-      {drawMode === 'draw_polygon' && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-10">
-          <div className="bg-gray-900/80 text-white px-4 py-2 rounded-lg text-sm">
-            Click on the map to draw the analysis area. Double-click to finish.
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
+  return <div ref={mapContainer} className="h-full w-full" />;
+});
 
 export default Map;

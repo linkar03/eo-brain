@@ -98,16 +98,130 @@ export interface ResultLayer {
   bbox: BBox;
   algorithm: string;
   createdAt: string;
+  /** What tells layers apart in the list, where known. Dates are YYYY-MM-DD. */
+  location?: string;
+  startDate?: string;
+  endDate?: string;
   visible: boolean;
   opacity?: number;
   vectorVisible?: boolean;
 }
 
-export interface AppState {
-  bbox: BBox | null;
-  isDrawing: boolean;
-  currentJob: JobStatusResponse | null;
-  resultLayers: ResultLayer[];
+export type BaseLayer = 'osm' | 'esri';
+export type Lang = 'it' | 'en';
+export type SttLang = 'auto' | Lang;
+export type InputMode = 'text' | 'voice';
+
+export type ServiceState = 'ok' | 'down' | 'not_configured';
+
+/** GET /api/status */
+export interface StatusResponse {
+  api: ServiceState;
+  database: ServiceState;
+  agent: ServiceState;
+  data_agent: ServiceState;
+  mcp_toolbox: ServiceState;
+  stt_available: boolean;
+  tts_available: boolean;
+  model: string | null;
+  stt_models: string[];
+  tts_voices: string[];
+  tts_default_voice: string;
+  skills: { name: string; description: string }[];
+}
+
+/** One item of GET /jobs. */
+export interface StoredJob {
+  job_id: string;
+  status: JobStatus;
   algorithm: string;
-  dateRange: { start: string; end: string };
+  progress: number;
+  created_at: string;
+  location: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  completed_at: string | null;
+  bbox: BBox | null;
+  coverage_pct: number | null;
+  low_coverage: boolean | null;
+}
+
+/** Rows returned by the read-only data agent or by a catalog query. */
+export interface QueryPayload {
+  sql: string | null;
+  columns: string[];
+  rows: unknown[][];
+  row_count: number;
+  truncated: boolean;
+  tool?: string | null;
+  params?: Record<string, unknown> | null;
+  source?: string | null;
+}
+
+export interface TraceEntry {
+  name: string;
+  source: string;
+  ok: boolean;
+  ms: number | null;
+  args_summary?: string;
+}
+
+/** The agent asks which of two indices was meant: they sound alike aloud. */
+export interface Clarify {
+  kind: 'index';
+  heard: 'ndvi' | 'ndwi';
+  options: ('ndvi' | 'ndwi')[];
+}
+
+/** A stored analysis the map can draw at once. */
+export interface LoadLayer {
+  job_id: string;
+  algorithm: string | null;
+  location: string | null;
+  tile_url: string;
+  vector_url: string | null;
+}
+
+export interface SkillEvent {
+  type: 'skill';
+  name: string;
+  level: 'L2' | 'L3';
+  reference?: string;
+}
+
+export type ToolEvent = { type: 'tool' } & TraceEntry;
+
+export interface UiEvent {
+  type: 'ui';
+  bbox: BBox | null;
+  job_id: string;
+  load_layer: LoadLayer | null;
+}
+
+export interface DoneEvent {
+  type: 'done';
+  text: string;
+  spoken_text: string | null;
+  job_id: string | null;
+  bbox: BBox | null;
+  query: QueryPayload | null;
+  tool_trace: TraceEntry[];
+  skills_loaded: string[];
+  model: string | null;
+  clarify: Clarify | null;
+  session_id: string;
+}
+
+export interface ErrorEvent {
+  type: 'error';
+  detail: string;
+}
+
+export type ChatEvent = SkillEvent | ToolEvent | UiEvent | DoneEvent | ErrorEvent;
+
+export interface ChatStreamRequest {
+  message: string;
+  session_id: string | null;
+  response_mode: InputMode;
+  input_mode: InputMode;
 }

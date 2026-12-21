@@ -98,7 +98,7 @@ jobs:
           tests/test_mcp_http.py tests/test_voice_http.py
 
   frontend:
-    name: frontend type check + unit tests (push-to-talk, mocked recogniser) + build
+    name: frontend type check + unit tests (chat, voice, map layers; browser audio mocked) + build
     runs-on: ubuntu-latest
     defaults:
       run:

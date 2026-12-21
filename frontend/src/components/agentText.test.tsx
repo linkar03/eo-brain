@@ -46,6 +46,23 @@ describe('AgentText', () => {
     expect(container.querySelector('strong')).toBeNull();
   });
 
+  it('renders *emphasis* that hugs its text', () => {
+    const el = render('A *flood* map of the *Po* (*città*).\n* a *bulleted* line');
+    expect([...el.querySelectorAll('em')].map(e => e.textContent)).toEqual(['flood', 'Po', 'città', 'bulleted']);
+    expect(el.textContent).toBe('A flood map of the Po (città).\n• a bulleted line');
+  });
+
+  it.each(['2 * 3 * 4', '2*3*4', 'a * b and c* d', 'files *.tif and *.png', '* \n**'])(
+    'leaves "%s" without emphasis', text => {
+      expect(render(text).querySelector('em')).toBeNull();
+    });
+
+  it('keeps asterisks inside code', () => {
+    const el = render('`*flood*`');
+    expect(el.querySelector('em')).toBeNull();
+    expect(el.querySelector('code')?.textContent).toBe('*flood*');
+  });
+
   it('never interprets a reply as HTML', () => {
     const text = '<img src=x onerror="alert(1)"> and **<b>bold</b>**';
     const el = render(text);
