@@ -9,6 +9,7 @@ import os
 import sys
 import asyncio
 import logging
+import math
 import uuid as uuid_mod
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Literal
@@ -52,7 +53,7 @@ from eo_brain.algorithms.vectorize import vectorize_cog, VectorizeConfig
 from eo_brain.db.vector_repo import vector_repo
 from eo_brain.api.mcp import McpEndpoint, McpOriginGuard
 from eo_brain.api import stt, tts
-from eo_brain.api.chat_stream import chat_events, done_event, ndjson_line
+from eo_brain.api.chat_stream import chat_events, done_event, ndjson_line, once_per_job
 from eo_brain.api.status import collect_status
 from eo_brain.api.voice_models import VoiceError
 
@@ -268,6 +269,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str] = None
     response_mode: Literal["text", "voice"] = "text"
+    input_mode: Literal["text", "voice"] = "text"  # "voice": the message was dictated
 
 
 class QueryPayload(BaseModel):
@@ -296,6 +298,7 @@ class ChatResponse(BaseModel):
     skills_loaded: List[str] = Field(default_factory=list)
     tool_trace: List[Dict[str, Any]] = Field(default_factory=list)
     model: Optional[str] = None
+    clarify: Optional[Dict[str, Any]] = None  # the reply asks which index was meant
 
 
 class TtsRequest(BaseModel):
@@ -752,14 +755,34 @@ async def get_job_status(job_id: str):
     )
 
 
+def _job_summary(job: Any) -> Dict[str, Any]:
+    """One row of GET /jobs. Old rows may lack params, result or coverage: null then."""
+    result = job.result if isinstance(job.result, dict) else {}
+    coverage = result.get("coverage") if isinstance(result.get("coverage"), dict) else {}
+    pct, low = coverage.get("coverage_pct"), coverage.get("low_coverage")
+    bbox = list(job.bbox or [])
+    return {
+        "job_id": str(job.id), "status": job.status, "algorithm": job.algorithm,
+        "progress": job.progress, "created_at": job.created_at.isoformat(),
+        "location": (job.params or {}).get("geocoded_name"),
+        "start_date": job.start_date.date().isoformat() if job.start_date else None,
+        "end_date": job.end_date.date().isoformat() if job.end_date else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        # NaN is not JSON.
+        "bbox": bbox if bbox and all(math.isfinite(v) for v in bbox) else None,
+        "coverage_pct": pct if isinstance(pct, (int, float)) and math.isfinite(pct) else None,
+        "low_coverage": low if isinstance(low, bool) else None,
+    }
+
+
 @app.get("/jobs")
-async def list_jobs(limit: int = Query(default=20, le=100)):
-    jobs = job_repo.list_recent(limit)
-    return [
-        {"job_id": str(j.id), "status": j.status, "algorithm": j.algorithm,
-         "progress": j.progress, "created_at": j.created_at.isoformat()}
-        for j in jobs
-    ]
+async def list_jobs(
+    limit: int = Query(default=20, le=100),
+    # Aliased: ``status`` is FastAPI's module of status codes here.
+    status_filter: Optional[Literal["pending", "processing", "completed", "failed"]] = Query(
+        default=None, alias="status"),
+):
+    return [_job_summary(j) for j in job_repo.list_recent(limit, status=status_filter)]
 
 
 @app.delete("/jobs/{job_id}")
@@ -820,9 +843,19 @@ async def chat_endpoint(req: ChatRequest):
 
     logger.info(f"Chat request: session={session_id[:8]}..., message='{req.message[:80]}'")
 
+    # Every job the run creates is started, also when it fails afterwards; a
+    # stored analysis it only loads is not.
+    loop = asyncio.get_running_loop()
+    start_job = once_per_job(_schedule_pending_job)
+
+    def on_event(event: Dict[str, Any]) -> None:  # called in the worker thread
+        if event.get("type") == "job_created":
+            loop.call_soon_threadsafe(start_job, dict(event))
+
     try:
         result = await asyncio.to_thread(
-            agent_chat, message=req.message, session_id=session_id, response_mode=req.response_mode
+            agent_chat, message=req.message, session_id=session_id, response_mode=req.response_mode,
+            input_mode=req.input_mode, on_event=on_event,
         )
     except Exception as e:
         logger.error(f"Agent chat failed: {e}", exc_info=True)
@@ -834,9 +867,6 @@ async def chat_endpoint(req: ChatRequest):
 
     logger.info(f"Chat result: job_id={result.get('job_id')}, text_len={len(result.get('text', ''))}")
 
-    if result.get("job_id"):
-        _schedule_pending_job(result["job_id"])
-
     return ChatResponse(
         text=result["text"],
         job_id=result.get("job_id"),
@@ -847,6 +877,7 @@ async def chat_endpoint(req: ChatRequest):
         skills_loaded=result.get("skills_loaded") or [],
         tool_trace=result.get("tool_trace") or [],
         model=result.get("model"),
+        clarify=result.get("clarify"),
     )
 
 
@@ -862,7 +893,8 @@ async def chat_stream_endpoint(req: ChatRequest):
     else:
         logger.info(f"Chat stream request: session={session_id[:8]}...")
         body = chat_events(agent_chat, message=req.message, session_id=session_id,
-                           response_mode=req.response_mode, schedule=_schedule_pending_job)
+                           response_mode=req.response_mode, input_mode=req.input_mode,
+                           schedule=_schedule_pending_job)
     return _ClosingStream(body, media_type="application/x-ndjson",
                           headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

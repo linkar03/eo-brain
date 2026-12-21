@@ -152,7 +152,7 @@ def test_the_agent_run_as_lines():
     assert [e["type"] for e in lines] == ["skill", "tool", "ui", "done"]
     done = lines[-1]
     assert set(done) == {"type", "text", "spoken_text", "job_id", "bbox", "query", "tool_trace",
-                         "skills_loaded", "model", "session_id"}
+                         "skills_loaded", "model", "clarify", "session_id"}
     assert done["session_id"] == "s1" and done["model"] == "model-a" and done["bbox"] == pytest.approx(BBOX)
     assert scheduled == [done["job_id"]]
 

@@ -43,30 +43,18 @@ def done_event(result: Mapping[str, Any], session_id: str) -> Dict[str, Any]:
         "type": "done", "text": result.get("text", ""), "spoken_text": result.get("spoken_text"),
         "job_id": result.get("job_id"), "bbox": result.get("bbox"), "query": result.get("query"),
         "tool_trace": result.get("tool_trace") or [], "skills_loaded": result.get("skills_loaded") or [],
-        "model": result.get("model"), "session_id": session_id,
+        "model": result.get("model"), "clarify": result.get("clarify"), "session_id": session_id,
     }
 
 
-async def chat_events(
-    chat: Callable[..., Mapping[str, Any]],
-    *,
-    message: str,
-    session_id: str,
-    response_mode: str,
-    schedule: Callable[[str], None],
-) -> AsyncIterator[bytes]:
+def once_per_job(schedule: Callable[[str], None]) -> Callable[[Dict[str, Any]], None]:
     """
-    Run ``chat`` and yield its events as lines. ``schedule`` is called on the
-    event loop for every job the run creates, whether or not anyone is reading.
+    A handler of "job_created" events, to be run on the event loop: ``schedule``
+    once per job; a failure to schedule is logged and goes no further.
     """
-    loop = asyncio.get_running_loop()
-    queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue()
     scheduled: "set[str]" = set()
 
-    def forward(event: Dict[str, Any]) -> None:
-        if event.get("type") != "job_created":
-            queue.put_nowait(event)
-            return
+    def start(event: Dict[str, Any]) -> None:
         job_id = str(event.get("job_id"))
         if job_id in scheduled:
             return
@@ -76,13 +64,40 @@ async def chat_events(
         except Exception:
             logger.error(f"Could not schedule job {job_id}", exc_info=True)
 
+    return start
+
+
+async def chat_events(
+    chat: Callable[..., Mapping[str, Any]],
+    *,
+    message: str,
+    session_id: str,
+    response_mode: str,
+    schedule: Callable[[str], None],
+    input_mode: str = "text",
+) -> AsyncIterator[bytes]:
+    """
+    Run ``chat`` and yield its events as lines. ``schedule`` is called on the
+    event loop for every job the run creates, whether or not anyone is reading.
+    """
+    loop = asyncio.get_running_loop()
+    queue: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue()
+    start_job = once_per_job(schedule)
+
+    def forward(event: Dict[str, Any]) -> None:
+        if event.get("type") == "job_created":
+            start_job(event)
+        else:
+            queue.put_nowait(event)
+
     def on_event(event: Dict[str, Any]) -> None:  # called in the worker thread
         loop.call_soon_threadsafe(forward, dict(event))
 
     async def run_chat() -> Mapping[str, Any]:
         try:
             return await asyncio.to_thread(
-                chat, message=message, session_id=session_id, response_mode=response_mode, on_event=on_event
+                chat, message=message, session_id=session_id, response_mode=response_mode,
+                input_mode=input_mode, on_event=on_event,
             )
         finally:
             # A thread that finished at once makes the await return without yielding:

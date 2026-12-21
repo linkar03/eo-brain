@@ -32,6 +32,7 @@ jobs:
           tests/test_mcp_server.py tests/test_skills.py
           tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py
           tests/test_stt.py tests/test_tts.py tests/test_chat_stream.py
+          tests/test_index_choice.py
       - name: Scripted tool-call eval (plumbing check, NOT model quality)
         run: python -m evals.run --provider scripted --suite tools
 

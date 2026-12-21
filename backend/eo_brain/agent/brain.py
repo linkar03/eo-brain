@@ -58,6 +58,12 @@ from eo_brain.agent.geocoder import (
     geocode_or_fail,
     normalize as normalize_place,
 )
+from eo_brain.agent.index_choice import (
+    SIMILAR_INDICES,
+    index_unclear,
+    names_another_place,
+    same_place,
+)
 from eo_brain.agent.llm import (
     LLMProvider,
     Message,
@@ -120,6 +126,7 @@ JOB_TOOLS = frozenset({"launch_analysis", "rerun_with_different_algorithm"})
 # Progressive disclosure: read-only, they return skill text and create nothing.
 SKILL_TOOLS = frozenset({"load_skill", "read_skill_reference"})
 RESPONSE_MODES = ("text", "voice")
+INPUT_MODES = ("text", "voice")  # typed, or dictated through speech-to-text
 VOICE_SKILL = "eo-voice-briefing"
 _NEEDS_USER_ACTION = (
     "Only the user can resolve this. Tell the user this limit and ask how they want to "
@@ -164,6 +171,41 @@ def _choice_rejection(e: PlaceChoiceNeeded) -> Dict[str, Any]:
             "which one is meant. Do not pick one yourself, and do not call launch_analysis or "
             "rerun_with_different_algorithm again in this turn. When the user answers, call "
             "launch_analysis with location set to the chosen candidate's 'location' text exactly."
+        ),
+    }
+
+
+def _index_rejection(heard: str, *, again: bool) -> Dict[str, Any]:
+    """
+    Tool result when a dictated acronym may be the other index: the user says
+    which is meant. ``again``: the answer to that question did not settle it.
+    """
+    if again:
+        error = (
+            "The answer was dictated and does not say clearly which is meant "
+            f"('{heard.upper()}' was about to be run): NDVI and NDWI sound alike aloud."
+        )
+        ask = (
+            "Ask the user, in their language, to answer with the word itself, \"vegetazione\" or "
+            "\"acqua\" (\"vegetation\" or \"water\" in English), not with the acronym."
+        )
+    else:
+        error = (
+            f"The request was dictated, and NDVI and NDWI sound alike aloud: '{heard.upper()}' was "
+            "heard, which may not be what was said."
+        )
+        ask = (
+            "Ask one short question in the user's language: vegetation or water? Name what each index "
+            "measures, because the acronyms alone sound the same aloud (example: \"Vuoi la vegetazione "
+            "(NDVI) o l'acqua (NDWI)?\")."
+        )
+    return {
+        "error": error,
+        "needs_user": True,
+        "options": [{"algorithm": a, "measures": m} for a, m in SIMILAR_INDICES.items()],
+        "action_required": (
+            f"{ask} Do not choose yourself, and do not call launch_analysis or "
+            "rerun_with_different_algorithm again in this turn."
         ),
     }
 
@@ -612,6 +654,10 @@ class _RequestContext:
     # Skills read in this request: "name" (L2) or "name/references/file.md" (L3), in order.
     skills_loaded: List[str] = field(default_factory=list)
     response_mode: str = "text"
+    message: str = ""  # the user's text, without the context note
+    input_mode: str = "text"
+    clarify: Optional[Dict[str, Any]] = None  # the question this request asks, for the client
+    index_answer: Optional[Dict[str, Any]] = None  # the index question of the previous turn
     # Listener for progress events (the chat stream); None for /mcp and /api/chat.
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None
 
@@ -672,6 +718,7 @@ class AgentResult:
     skills_loaded: List[str] = field(default_factory=list)
     spoken_text: Optional[str] = None  # response_mode "voice": the reply prepared for speech
     created_jobs: List[str] = field(default_factory=list)  # jobs this request created (not in the API)
+    clarify: Optional[Dict[str, Any]] = None  # set when the reply asks the user to choose an index
 
     @property
     def tool_trace(self) -> List[Dict[str, Any]]:
@@ -683,7 +730,7 @@ class AgentResult:
         return {
             "text": self.text, "job_id": self.job_id, "bbox": self.bbox, "query": self.query,
             "skills_loaded": list(self.skills_loaded), "tool_trace": self.tool_trace,
-            "spoken_text": self.spoken_text, "model": self.model,
+            "spoken_text": self.spoken_text, "model": self.model, "clarify": self.clarify,
         }
 
 
@@ -772,7 +819,7 @@ class ToolExecutor:
         """
         ``place``: an area already resolved (rerun on the session's area); no lookup then.
         No period argument at all means the default window, or, for the answer to a
-        place question, the period of the request that asked it.
+        place or index question, the period of the request that asked it.
         """
         logger.info(
             f"launch_analysis: location='{location}', algorithm='{algorithm}', "
@@ -785,16 +832,33 @@ class ToolExecutor:
             logger.warning(f"Validation failed: {e}")
             return _rejection(str(e), needs_user=e.needs_user)
 
-        geo = place if place is not None else self._pending_choice(ctx, location)
-        if geo is not None and place is None:
-            logger.info(f"'{location}' is a candidate the user was asked to choose: {geo.name}")
-            if days_back is None and not date_given(start_date) and not date_given(end_date):
-                # The answer to a place question often repeats no period: the
-                # user already gave one, with the request that was asked about.
-                remembered = self._pending_period(ctx)
-                days_back, start_date, end_date = (
-                    remembered["days_back"], remembered["start_date"], remembered["end_date"]
-                )
+        # The index question of the previous turn, unless the user names another
+        # place: whatever the model passes, this message then answers it.
+        asked = ctx.index_answer
+        if asked and names_another_place(ctx.message, location, asked["location"]):
+            asked = None
+        # Its stored area and period only for the same place: a location the
+        # model derived ("the city nearby") is geocoded as given.
+        answer = asked if asked and same_place(location, asked["location"]) else None
+        geo = place
+        if geo is None and answer is not None:
+            geo = answer["place"]  # the name geocoded again could give another area
+        picked_algo = None  # the index of the place question this location answers
+        remembered = answer
+        if geo is None:
+            geo = self._pending_choice(ctx, location)
+            if geo is not None:
+                logger.info(f"'{location}' is a candidate the user was asked to choose: {geo.name}")
+                pending = self._pending_place(ctx)
+                picked_algo = pending.get("algorithm")
+                remembered = remembered or pending
+        if remembered is not None and days_back is None and not date_given(start_date) \
+                and not date_given(end_date):
+            # The answer to a question often repeats no period: the user
+            # already gave one, with the request that was asked about.
+            days_back, start_date, end_date = (
+                remembered.get(k) for k in ("days_back", "start_date", "end_date")
+            )
 
         try:
             period = resolve_period(days_back, start_date, end_date, self._now(ctx),
@@ -802,6 +866,22 @@ class ToolExecutor:
         except ValidationError as e:
             logger.warning(f"Period rejected: {e}")
             return _rejection(str(e), needs_user=e.needs_user)
+
+        # Not asked for an index that was settled before the place was asked
+        # (``picked_algo``), unless this turn answers the question about it.
+        if (ctx.input_mode == "voice" and (asked is not None or picked_algo != algo)
+                and index_unclear(ctx.message, location, algo, answering=asked is not None)):
+            logger.info(f"Dictated '{algo}' needs a confirmation for '{location}'")
+            question = {"location": location, "place": geo, "algorithm": algo,
+                        "request": ctx.message, **_period_args(period)}
+            if asked is not None:
+                # The same question again: the request first made, not the unclear
+                # answer, and not a place or period the user did not give.
+                kept = ("location", "request") if answer is not None else (
+                    "location", "request", "place", "days_back", "start_date", "end_date")
+                question.update({k: asked[k] for k in kept})
+            self._remember_index_question(ctx, question)
+            return _index_rejection(algo, again=asked is not None)
 
         if geo is None:
             if ctx.geocodes >= _MAX_GEOCODES_PER_REQUEST:
@@ -926,10 +1006,9 @@ class ToolExecutor:
             "candidates": list(e.candidates), "note_shown": False,
         })
 
-    def _pending_period(self, ctx: _RequestContext) -> Dict[str, Any]:
-        """The period of the request that asked the place question, as it was requested."""
-        pending = self.sessions.get_or_create(ctx.session_id).get_context("pending_place") or {}
-        return {k: pending.get(k) for k in ("days_back", "start_date", "end_date")}
+    def _pending_place(self, ctx: _RequestContext) -> Dict[str, Any]:
+        """The open place question: the index and period of the request that asked it."""
+        return self.sessions.get_or_create(ctx.session_id).get_context("pending_place") or {}
 
     def _pending_choice(self, ctx: _RequestContext, location: str) -> Optional[GeocodingResult]:
         """
@@ -956,6 +1035,14 @@ class ToolExecutor:
             if tokens and own <= tokens and tokens <= set(normalize_place(f"{c.label} {c.kind}").split()):
                 hits.append(c)
         return hits[0].result if len(hits) == 1 else None
+
+    # -- Choosing between indices that sound alike --
+
+    def _remember_index_question(self, ctx: _RequestContext, question: Dict[str, Any]) -> None:
+        """``question``: location, place, algorithm, request and the period arguments."""
+        ctx.clarify = {"kind": "index", "heard": question["algorithm"], "options": list(SIMILAR_INDICES)}
+        if ctx.session_id:
+            self.sessions.get_or_create(ctx.session_id).set_context(pending_index=question)
 
     def _get_job_status(self, ctx: _RequestContext, job_id: Optional[str] = None) -> Dict[str, Any]:
         if not job_id:
@@ -1011,6 +1098,17 @@ class ToolExecutor:
         # place in the same message, this also blocks that legitimate retry.)
         if not ctx.session_id:
             return _rejection("No session context. Please specify a location.", needs_user=True)
+
+        asked = ctx.index_answer
+        if asked:
+            try:
+                chosen = resolve_algorithm(algorithm)
+            except ValidationError:
+                chosen = None
+            if chosen in SIMILAR_INDICES:
+                # The answer to the index question: it is about that request,
+                # which may be for another area than the last analysis.
+                return self._launch(ctx, location=asked["location"], algorithm=chosen, place=asked["place"])
 
         session = self.sessions.get_or_create(ctx.session_id)
         last_location = session.get_context("last_location")
@@ -1323,6 +1421,25 @@ class Agent(ToolExecutor):
             f"{pass_back}. Otherwise ignore this context.]"
         )
 
+    def _index_note(self, asked: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Context for the turn after an index question, like ``_pending_note``."""
+        if not asked:
+            return None
+        if asked.get("days_back") is not None:
+            period = f"{asked['days_back']} days"
+            pass_back = f"days_back {asked['days_back']}"
+        else:
+            period = f"{asked['start_date']} to {asked['end_date']}"
+            pass_back = f"start_date {asked['start_date']} and end_date {asked['end_date']}"
+        return (
+            "[Context from the app, not written by the user: the previous reply asked whether the user "
+            f"meant vegetation (NDVI) or water (NDWI) for '{asked['location']}' ({period}). If the "
+            "message below answers, call launch_analysis with location set to "
+            f"'{asked['location']}' exactly as written, algorithm ndvi for vegetation or ndwi for "
+            f"water, and {pass_back}. The user's request was: '{' '.join(asked['request'].split())}'; "
+            "reply in the language of that request. Otherwise ignore this context.]"
+        )
+
     # -- Loop --
 
     def _voice_block(self) -> str:
@@ -1425,7 +1542,7 @@ class Agent(ToolExecutor):
 
     def run(
         self, message: str, session_id: str, *, response_mode: str = "text",
-        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None, input_mode: str = "text",
     ) -> AgentResult:
         """
         Process a user message. Each request is stateless towards the model
@@ -1438,22 +1555,31 @@ class Agent(ToolExecutor):
         put in the system prompt, and ``spoken_text`` holds the reply without
         markdown, URLs, IDs or SQL, cut at a sentence end.
 
+        ``input_mode="voice"``: the message was dictated, so an NDVI or NDWI
+        named only by its acronym is confirmed before a job starts.
+
         ``on_event`` is called from this thread as things happen, with dicts of
         type "skill", "job_created", "tool" and "ui". Its exceptions are logged
         and ignored.
         """
         if response_mode not in RESPONSE_MODES:
             raise ValueError(f"response_mode must be one of {RESPONSE_MODES}, not {response_mode!r}")
+        if input_mode not in INPUT_MODES:
+            raise ValueError(f"input_mode must be one of {INPUT_MODES}, not {input_mode!r}")
         message = sanitize_input(message)
         if not message.strip():
             return AgentResult(text="Please enter a message.")
 
-        self.sessions.get_or_create(session_id)
+        session = self.sessions.get_or_create(session_id)
         ctx = _RequestContext(session_id=session_id, now=self.clock(), response_mode=response_mode,
-                              on_event=on_event)
+                              on_event=on_event, message=message, input_mode=input_mode)
+        # The index question lives for exactly one turn: this one may answer it.
+        ctx.index_answer = session.get_context("pending_index")
+        session.set_context(pending_index=None)
         if response_mode == "voice":
             _skill_loaded(ctx, VOICE_SKILL)
-        note = self._pending_note(session_id)
+        # A place question and an index question are never both new.
+        note = self._index_note(ctx.index_answer) or self._pending_note(session_id)
         model_message = f"{note}\n\nUser message: {message}" if note else message
 
         try:
@@ -1468,6 +1594,7 @@ class Agent(ToolExecutor):
             logger.info(f"Job created via tool call: {job_id}")
 
         reply_text = re.sub(r"\s*\[JOB_CREATED:[^\]]*\]", "", reply_text).strip()
+        said = reply_text  # read aloud without the sentence added below, which is in English
         if ctx.created_jobs and ctx.last_launch is not None:
             reply_text = _with_period(reply_text, ctx.last_launch)
 
@@ -1482,18 +1609,19 @@ class Agent(ToolExecutor):
                 logger.warning("Could not read back job bbox", exc_info=True)
 
         query = ctx.last_query.to_api_payload() if ctx.last_query is not None else None
-        spoken = prepare_spoken_text(reply_text) if response_mode == "voice" else None
+        spoken = prepare_spoken_text(said or reply_text) if response_mode == "voice" else None
         return AgentResult(
             text=reply_text, job_id=job_id, bbox=bbox, tool_calls=ctx.trace, model=model,
             query=query, skills_loaded=list(ctx.skills_loaded), spoken_text=spoken,
-            created_jobs=list(ctx.created_jobs),
+            created_jobs=list(ctx.created_jobs), clarify=ctx.clarify,
         )
 
     def chat(
         self, message: str, session_id: str, *, response_mode: str = "text",
-        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None, input_mode: str = "text",
     ) -> Dict[str, Any]:
-        return self.run(message, session_id, response_mode=response_mode, on_event=on_event).to_api_dict()
+        return self.run(message, session_id, response_mode=response_mode, on_event=on_event,
+                        input_mode=input_mode).to_api_dict()
 
 
 # -- Default (production) agent, built lazily on first use --
@@ -1594,10 +1722,11 @@ def get_default_tools() -> ToolExecutor:
 
 def chat(
     message: str, session_id: str, *, response_mode: str = "text",
-    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None, input_mode: str = "text",
 ) -> dict:
     """Entry point used by POST /api/chat and /api/chat/stream: AgentResult.to_api_dict()."""
     agent = get_default_agent()
     if agent is None:
         return AgentResult(text=_NOT_CONFIGURED_TEXT).to_api_dict()
-    return agent.chat(message, session_id, response_mode=response_mode, on_event=on_event)
+    return agent.chat(message, session_id, response_mode=response_mode, on_event=on_event,
+                      input_mode=input_mode)

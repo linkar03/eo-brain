@@ -156,9 +156,9 @@ class InMemoryJobRepository:
     def all(self) -> List[JobRecord]:
         return list(self._jobs.values())
 
-    def list_recent(self, limit: int = 20) -> List[JobRecord]:
+    def list_recent(self, limit: int = 20, status: Optional[str] = None) -> List[JobRecord]:
         jobs = sorted(self._jobs.values(), key=lambda j: (j.created_at, j.id.int), reverse=True)
-        return jobs[:limit]
+        return [j for j in jobs if status is None or j.status == status][:limit]
 
 
 class EmptyQueryExecutor:

@@ -10,7 +10,7 @@ Validates:
 import pytest
 import asyncio
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch, MagicMock
 
 from fastapi.testclient import TestClient
@@ -22,6 +22,7 @@ sys.modules['pystac_client'] = MagicMock()
 sys.modules['odc.stac'] = MagicMock()
 
 from eo_brain.api.main import app, settings
+from evals.stubs import FIXED_NOW, InMemoryJobRepository
 
 
 class TestAPIEndpoints:
@@ -177,6 +178,62 @@ class TestJobManagement:
     def test_delete_invalid_job_id(self, client):
         response = client.delete("/jobs/invalid")
         assert response.status_code == 400
+
+
+class TestJobList:
+    """GET /jobs, the history list, on an in-memory repository."""
+
+    @pytest.fixture
+    def client(self):
+        return TestClient(app)
+
+    @pytest.fixture
+    def repo(self):
+        repo = InMemoryJobRepository()
+        with patch("eo_brain.api.main.job_repo", repo):
+            yield repo
+
+    @staticmethod
+    def _job(repo, **changes):
+        job = repo.create(algorithm="ndvi", provider="element84-s2", bbox=[11.15, 43.72, 11.33, 43.83],
+                          start_date=FIXED_NOW - timedelta(days=7), end_date=FIXED_NOW,
+                          params={"geocoded_name": "Firenze"})
+        for name, value in changes.items():
+            setattr(job, name, value)
+        return job
+
+    def test_a_completed_job(self, client, repo):
+        job = self._job(repo, status="completed", completed_at=FIXED_NOW,
+                        result={"coverage": {"coverage_pct": 84.4, "low_coverage": False}})
+        [row] = client.get("/jobs").json()
+        assert row == {
+            "job_id": str(job.id), "status": "completed", "algorithm": "ndvi", "progress": 0,
+            "created_at": FIXED_NOW.isoformat(), "location": "Firenze", "start_date": "2026-01-08",
+            "end_date": "2026-01-15", "completed_at": FIXED_NOW.isoformat(),
+            "bbox": [11.15, 43.72, 11.33, 43.83], "coverage_pct": 84.4, "low_coverage": False,
+        }
+
+    @pytest.mark.parametrize("result", [
+        None, {}, {"coverage": None}, {"coverage": {"coverage_pct": float("nan")}},
+    ])
+    def test_an_old_row_has_nulls(self, client, repo, result):
+        self._job(repo, params={}, result=result, bbox=[])
+        response = client.get("/jobs")
+        assert response.status_code == 200
+        [row] = response.json()
+        for field in ("location", "completed_at", "bbox", "coverage_pct", "low_coverage"):
+            assert row[field] is None
+
+    def test_status_filters_before_the_limit(self, client, repo):
+        done = [self._job(repo, status="completed") for _ in range(2)]
+        for _ in range(3):
+            self._job(repo)
+        rows = client.get("/jobs", params={"status": "completed", "limit": 2}).json()
+        assert [r["job_id"] for r in rows] == [str(j.id) for j in reversed(done)]
+        assert len(client.get("/jobs").json()) == 5
+
+    def test_an_unknown_status_is_refused(self, client, repo):
+        assert client.get("/jobs", params={"status": "done"}).status_code == 422
 
 
 class TestAsyncExecution:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional
 
@@ -110,6 +111,18 @@ _WORDS = (
 )
 
 
+# A one-word "Acqua." comes back like this (measured 2026-12-21, synthetic speech,
+# both models), and it is the natural answer to "vegetation or water?". Only as
+# the whole text: "Agua Caliente" is a place.
+_WATER_MISHEARD = re.compile(r"(?:agua|aqua|acua|akua)\s*[.!?\u2026]*", re.I)
+
+
+def _wrong_script(text: str) -> bool:
+    """Letters, but not one Latin: speech in Italian or English is never written so."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and not any("LATIN" in unicodedata.name(ch, "") for ch in letters)
+
+
 def _acronym(term: str, match: "re.Match[str]") -> str:
     """``term`` in place of the match; a dotted form ("N.D.V.I.") also takes its own last dot."""
     dot = match.group(2)
@@ -128,6 +141,8 @@ def clean_transcript(text: Optional[str]) -> str:
         out = out[1:-1].strip()
     if not re.search(r"\w", out) or _ANNOTATION.fullmatch(out) or _NO_SPEECH.fullmatch(out):
         return ""
+    if _WATER_MISHEARD.fullmatch(out):
+        return "acqua"
     for term, pattern in _ACRONYMS:
         out = pattern.sub(lambda m, term=term: _acronym(term, m), out)
     for pattern, replacement in _WORDS:
@@ -162,6 +177,7 @@ async def transcribe(
     started = time.perf_counter()
     client = voice_models.voice_client()
     contents = [types.Part.from_bytes(data=data, mime_type=mime), build_prompt(lang)]
+    unreadable = None  # the model that answered in another script
     for candidate in [model] if model is not None else cooldown.ordered(models):
         # The transcription models take no config.
         kwargs = {} if "transcribe" in candidate else {"config": no_thinking()}
@@ -173,5 +189,14 @@ async def transcribe(
             continue
         ms = round((time.perf_counter() - started) * 1000)
         logger.info(f"stt model={candidate} ms={ms}")
-        return Transcript(text=clean_transcript(reply), model=candidate, latency_ms=ms)
+        text = clean_transcript(reply)
+        if _wrong_script(text):
+            # Not a quota problem: no cooldown. The text is never logged.
+            logger.warning(f"stt model={candidate} answered with no Latin letter")
+            unreadable = candidate
+            continue
+        return Transcript(text=text, model=candidate, latency_ms=ms)
+    if unreadable is not None:
+        # As for silence: nothing usable was heard.
+        return Transcript(text="", model=unreadable, latency_ms=round((time.perf_counter() - started) * 1000))
     raise VoiceError(502, "Transcription failed: the speech service did not answer. Try again.")

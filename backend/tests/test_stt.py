@@ -264,6 +264,49 @@ def test_the_reply_is_filtered_in_a_request(monkeypatch):
     assert run().text == ""
 
 
+@pytest.mark.parametrize("reply", ["agua", "Agua.", "AQUA!", "acua", "Akua...", '"Agua."'])
+def test_a_misheard_one_word_acqua_is_put_right(reply):
+    assert stt.clean_transcript(reply) == "acqua"
+
+
+@pytest.mark.parametrize("sentence", ["Agua Caliente", "Mostra Aqua Park", "l'agua", "aquapark"])
+def test_agua_inside_a_longer_text_stays(sentence):
+    assert stt.clean_transcript(sentence) == sentence
+
+
+DEVANAGARI = "\u0906\u0915\u0941\u0906"
+
+
+def test_a_reply_in_another_script_goes_to_the_next_model(monkeypatch, caplog):
+    client = configure(monkeypatch, {"stt-transcribe-a": DEVANAGARI, "stt-b": "acqua"})
+    caplog.set_level(logging.DEBUG)
+    result = run()
+    assert (result.text, result.model) == ("acqua", "stt-b")
+    assert "stt-transcribe-a answered with no Latin letter" in caplog.text and DEVANAGARI not in caplog.text
+    client.calls.clear()
+    run()  # no cooldown: the first model is still first
+    assert client.calls[0][0] == "stt-transcribe-a"
+
+
+@pytest.mark.parametrize("second", [DEVANAGARI, ApiError(500)])
+def test_no_latin_text_from_any_model_is_empty_like_silence(monkeypatch, second):
+    configure(monkeypatch, {"stt-transcribe-a": DEVANAGARI, "stt-b": second})
+    assert run().text == ""
+
+
+def test_an_explicit_model_in_another_script_gives_an_empty_text(monkeypatch):
+    client = configure(monkeypatch, {"stt-transcribe-a": DEVANAGARI, "stt-b": "acqua"})
+    result = run(model="stt-transcribe-a")
+    assert (result.text, result.model) == ("", "stt-transcribe-a")
+    assert [c[0] for c in client.calls] == ["stt-transcribe-a"]
+
+
+@pytest.mark.parametrize("reply", ["\u00e8", "Citt\u00e0 \u00e9.", "30", "2025, 0.65", "NDVI \u0906"])
+def test_latin_letters_and_digits_are_kept(monkeypatch, reply):
+    client = configure(monkeypatch, {"stt-transcribe-a": reply})
+    assert run().text == reply and len(client.calls) == 1
+
+
 def test_voice_client_uses_v1beta_one_attempt_and_is_built_once(monkeypatch):
     genai = pytest.importorskip("google.genai")
     built = []

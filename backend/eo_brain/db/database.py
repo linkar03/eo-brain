@@ -73,6 +73,9 @@ def _row_to_job(row: dict) -> "JobRecord":
         row['bbox'] = [float(p1[0]), float(p1[1]), float(p3[0]), float(p3[1])]
     else:
         row['bbox'] = []
+    # Both columns are nullable: one such row must not break a whole listing.
+    row['params'] = row.get('params') or {}
+    row['progress'] = row.get('progress') or 0
     return JobRecord(**row)
 
 
@@ -232,16 +235,19 @@ class JobRepository:
             with conn.cursor() as cur:
                 cur.execute(sql, (message, str(job_id)))
 
-    def list_recent(self, limit: int = 20) -> List[JobRecord]:
-        sql = """
+    def list_recent(self, limit: int = 20, status: Optional[str] = None) -> List[JobRecord]:
+        """The latest jobs, newest first; with ``status``, the latest ``limit`` of that status."""
+        where = "WHERE status = %s" if status else ""
+        sql = f"""
             SELECT *, ST_AsText(bbox) as bbox_text
             FROM jobs
+            {where}
             ORDER BY created_at DESC
             LIMIT %s
         """
         with get_connection() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(sql, (limit,))
+                cur.execute(sql, (status, limit) if status else (limit,))
                 return [_row_to_job(dict(row)) for row in cur.fetchall()]
 
     def delete(self, job_id: UUID) -> bool:

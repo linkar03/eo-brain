@@ -147,7 +147,7 @@ def test_chat_stream_lines_and_job_scheduling(client):
                       start_date=FIXED_NOW - timedelta(days=7), end_date=FIXED_NOW,
                       params={"resolution_m": 20, "apply_cloud_mask": True})
 
-    def chat(*, message, session_id, response_mode, on_event):
+    def chat(*, message, session_id, response_mode, input_mode, on_event):
         on_event({"type": "job_created", "job_id": str(job.id)})
         on_event({"type": "tool", "name": "launch_analysis", "source": "native", "ok": True, "ms": 1})
         return {"text": "ok", "job_id": str(job.id)}
@@ -169,6 +169,75 @@ def test_chat_stream_without_an_agent(client):
         same = client.post("/api/chat", json={"message": "ciao"}).json()["text"]
     [done] = [json.loads(line) for line in r.text.splitlines()]
     assert done["type"] == "done" and done["text"] == same and done["session_id"]
+
+
+# ---------------------------------------------------------------- dictated input, the index question, job starts
+
+CLARIFY = {"kind": "index", "heard": "ndvi", "options": ["ndvi", "ndwi"]}
+
+
+def pending_job(repo):
+    return repo.create(algorithm="ndvi", provider="element84-s2", bbox=[11.15, 43.72, 11.33, 43.83],
+                       start_date=FIXED_NOW - timedelta(days=7), end_date=FIXED_NOW,
+                       params={"resolution_m": 20, "apply_cloud_mask": True})
+
+
+def post_chat(client, route, **body):
+    """The reply of either chat route: the JSON body, or the stream's closing line."""
+    r = client.post(route, json={"message": "ndvi firenze", "session_id": "s1", **body})
+    assert r.status_code == 200
+    return r.json() if route == "/api/chat" else json.loads(r.text.splitlines()[-1])
+
+
+@pytest.mark.parametrize("route", ["/api/chat", "/api/chat/stream"])
+def test_input_mode_reaches_the_agent_and_clarify_reaches_the_client(client, route):
+    chat = MagicMock(return_value={"text": "?", "clarify": CLARIFY})
+    with agent_is(chat):
+        assert post_chat(client, route, input_mode="voice")["clarify"] == CLARIFY
+        assert chat.call_args.kwargs["input_mode"] == "voice"
+        post_chat(client, route)
+        assert chat.call_args.kwargs["input_mode"] == "text"
+        assert client.post(route, json={"message": "ciao", "input_mode": "sing"}).status_code == 422
+
+
+def test_chat_schedules_every_created_job_once(client):
+    repo = InMemoryJobRepository()
+    first, second = pending_job(repo), pending_job(repo)
+
+    def chat(*, on_event, **kw):
+        for job in (first, first, second):
+            on_event({"type": "job_created", "job_id": str(job.id)})
+        return {"text": "ok", "job_id": str(second.id)}
+
+    with agent_is(chat), patch("eo_brain.api.main.job_repo", repo), \
+            patch("eo_brain.api.main._schedule_job") as schedule:
+        post_chat(client, "/api/chat")
+    assert [c.args[0] for c in schedule.call_args_list] == [first.id, second.id]
+
+
+def test_chat_does_not_schedule_a_loaded_analysis(client):
+    repo = InMemoryJobRepository()
+    loaded = pending_job(repo)
+    chat = MagicMock(return_value={"text": "ok", "job_id": str(loaded.id)})
+    with agent_is(chat), patch("eo_brain.api.main.job_repo", repo), \
+            patch("eo_brain.api.main._schedule_job") as schedule:
+        post_chat(client, "/api/chat")
+    schedule.assert_not_called()
+
+
+def test_chat_schedules_a_job_created_before_the_agent_failed(client):
+    repo = InMemoryJobRepository()
+    job = pending_job(repo)
+
+    def chat(*, on_event, **kw):
+        on_event({"type": "job_created", "job_id": str(job.id)})
+        raise RuntimeError("boom")
+
+    with agent_is(chat), patch("eo_brain.api.main.job_repo", repo), \
+            patch("eo_brain.api.main._schedule_job") as schedule:
+        assert post_chat(client, "/api/chat")["text"].startswith("Agent error: RuntimeError")
+    schedule.assert_called_once()
+    assert schedule.call_args.args[0] == job.id
 
 
 # ---------------------------------------------------------------- the MCP guard

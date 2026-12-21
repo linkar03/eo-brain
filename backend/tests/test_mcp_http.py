@@ -195,7 +195,10 @@ def test_chat_schedules_through_the_same_helper(client, repo):
     job = repo.create(algorithm="ndwi", provider="element84-s2", bbox=[11.15, 43.72, 11.33, 43.83],
                       start_date=FIXED_NOW - timedelta(days=7), end_date=FIXED_NOW,
                       params={"resolution_m": 20, "geocoded_name": "Firenze", "apply_cloud_mask": True})
-    chat = MagicMock(return_value={"text": "ok", "job_id": str(job.id)})
+    def chat(*, on_event, **kw):
+        on_event({"type": "job_created", "job_id": str(job.id)})
+        return {"text": "ok", "job_id": str(job.id)}
+
     with patch("eo_brain.api.main._get_agent_chat", return_value=chat):
         r = client.post("/api/chat", json={"message": "ndwi firenze", "session_id": "s1"})
     assert r.status_code == 200 and r.json()["job_id"] == str(job.id)

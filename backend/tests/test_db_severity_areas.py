@@ -282,6 +282,15 @@ def _classes(algorithm, counts):
             for s, quad in severity_classes(algorithm)]
 
 
+def test_list_recent_filters_by_status_before_the_limit(repo):
+    repo, created = repo
+    failed = _new_job(repo, created, "flood")
+    repo.fail(failed, "synthetic")
+    pending = _new_job(repo, created, "flood")
+    assert [j.id for j in repo.list_recent(1)] == [pending]
+    assert [j.id for j in repo.list_recent(1, status="failed")] == [failed]
+
+
 def test_complete_writes_every_class_with_the_job(repo, admin, agent):
     jobs, created = repo
     jid = _new_job(jobs, created, "lisa")

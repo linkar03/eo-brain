@@ -127,7 +127,7 @@ def test_key_rules_are_the_bullets_of_their_section():
     assert registry.load("eo-analysis-launch").key_rules() == []
     assert len(registry.load("eo-coverage-diagnostics").key_rules()) == 2
     assert len(registry.load("eo-postgis-analytics").key_rules()) == 3
-    assert len(registry.load("eo-voice-briefing").key_rules()) == 3
+    assert len(registry.load("eo-voice-briefing").key_rules()) == 4
 
 
 def test_key_rules_join_wrapped_lines_and_stop_at_the_next_heading(tmp_path):
