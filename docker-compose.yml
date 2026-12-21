@@ -48,6 +48,12 @@ services:
       # Empty = built-in defaults in eo_brain/agent/providers/gemini.py
       - GEMINI_MODEL=${GEMINI_MODEL:-}
       - GEMINI_FALLBACK_MODELS=${GEMINI_FALLBACK_MODELS:-}
+      # Voice endpoints (/api/transcribe, /api/tts). No built-in defaults: empty = off.
+      - GEMINI_STT_MODEL=${GEMINI_STT_MODEL:-}
+      - GEMINI_STT_FALLBACK_MODEL=${GEMINI_STT_FALLBACK_MODEL:-}
+      - GEMINI_TTS_MODEL=${GEMINI_TTS_MODEL:-}
+      - GEMINI_TTS_FALLBACK_MODEL=${GEMINI_TTS_FALLBACK_MODEL:-}
+      - GEMINI_TTS_VOICE=${GEMINI_TTS_VOICE:-}
       # Data agent: separate least-privilege connection (role agent_reader, SELECT on
       # schema "agent" only, read-only transactions). Unset = query_database disabled.
       - AGENT_DATABASE_URL=postgresql://agent_reader:${AGENT_DB_PASSWORD:-agent_reader_dev}@db:5432/eo_brain

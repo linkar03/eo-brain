@@ -612,6 +612,52 @@ class _RequestContext:
     # Skills read in this request: "name" (L2) or "name/references/file.md" (L3), in order.
     skills_loaded: List[str] = field(default_factory=list)
     response_mode: str = "text"
+    # Listener for progress events (the chat stream); None for /mcp and /api/chat.
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None
+
+
+def _emit(ctx: _RequestContext, event: Dict[str, Any]) -> None:
+    """Hand one progress event to the request's listener, if any. A broken listener never affects it."""
+    if ctx.on_event is None:
+        return
+    try:
+        ctx.on_event(event)
+    except Exception as e:
+        logger.warning(f"Progress listener failed on a {event.get('type')} event: {type(e).__name__}")
+
+
+def _skill_loaded(ctx: _RequestContext, entry: str) -> None:
+    """Record a skill ("name") or reference ("name/references/x.md") once, and announce it."""
+    if entry in ctx.skills_loaded:
+        return
+    ctx.skills_loaded.append(entry)
+    name, _, reference = entry.partition("/")
+    event = {"type": "skill", "name": name, "level": "L3" if reference else "L2"}
+    if reference:
+        event["reference"] = reference
+    _emit(ctx, event)
+
+
+# Calls that put an analysis on the map when they succeed.
+_MAP_TOOLS = JOB_TOOLS | {"load_existing_analysis"}
+
+
+def _announce_call(ctx: _RequestContext, inv: ToolInvocation) -> None:
+    """The trace entry of an action call (not of a skill read) and, when it has one, its map change."""
+    if inv.name in SKILL_TOOLS or ctx.on_event is None:
+        return
+    entry = trace_entry(inv)
+    del entry["args_summary"]
+    _emit(ctx, {"type": "tool", **entry})
+    result = inv.result or {}
+    job_id = result.get("job_id")
+    if inv.name not in _MAP_TOOLS or not entry["ok"] or not job_id:
+        return
+    layer = None
+    if result.get("tile_url"):
+        # A completed stored analysis: the map can draw it now. Otherwise the client polls the job.
+        layer = {k: result.get(k) for k in ("job_id", "algorithm", "location", "tile_url", "vector_url")}
+    _emit(ctx, {"type": "ui", "bbox": result.get("bbox"), "job_id": job_id, "load_layer": layer})
 
 
 @dataclass
@@ -637,7 +683,7 @@ class AgentResult:
         return {
             "text": self.text, "job_id": self.job_id, "bbox": self.bbox, "query": self.query,
             "skills_loaded": list(self.skills_loaded), "tool_trace": self.tool_trace,
-            "spoken_text": self.spoken_text,
+            "spoken_text": self.spoken_text, "model": self.model,
         }
 
 
@@ -807,6 +853,7 @@ class ToolExecutor:
             return {"error": f"Failed to create job: {e}"}
 
         ctx.created_jobs.append(str(job.id))
+        _emit(ctx, {"type": "job_created", "job_id": str(job.id)})
 
         if ctx.session_id:
             try:
@@ -1142,8 +1189,7 @@ class ToolExecutor:
             doc = self.skills.load(name)
         except SkillError as e:
             return {"error": str(e)}
-        if doc.name not in ctx.skills_loaded:
-            ctx.skills_loaded.append(doc.name)
+        _skill_loaded(ctx, doc.name)
         return {
             "skill": doc.name, "level": "L2", "instructions": doc.body,
             "references": list(doc.references),
@@ -1160,9 +1206,7 @@ class ToolExecutor:
             content = self.skills.read_reference(skill_name, ref)
         except SkillError as e:
             return {"error": str(e)}
-        loaded = f"{skill_name.strip()}/{ref}"
-        if loaded not in ctx.skills_loaded:
-            ctx.skills_loaded.append(loaded)
+        _skill_loaded(ctx, f"{skill_name.strip()}/{ref}")
         return {"skill": skill_name.strip(), "reference": ref, "level": "L3", "content": content}
 
     # -- Dispatch --
@@ -1181,6 +1225,7 @@ class ToolExecutor:
                 "action_required": _BLOCKED_ACTION,
             }
             ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=blocked))
+            _announce_call(ctx, ctx.trace[-1])
             return blocked
         started = time.perf_counter()
         if not handler:
@@ -1201,6 +1246,7 @@ class ToolExecutor:
             ctx.needs_user = str(result.get("error", ""))
         ms = round((time.perf_counter() - started) * 1000)
         ctx.trace.append(ToolInvocation(name=fn_name, args=dict(fn_args), result=result, ms=ms))
+        _announce_call(ctx, ctx.trace[-1])
         return result
 
     def call_tool(self, name: str, args: Dict[str, Any], *, session_id: str) -> ToolOutcome:
@@ -1377,7 +1423,10 @@ class Agent(ToolExecutor):
     def _has_side_effects(ctx: _RequestContext) -> bool:
         return bool(ctx.created_jobs) and ctx.last_launch is not None
 
-    def run(self, message: str, session_id: str, *, response_mode: str = "text") -> AgentResult:
+    def run(
+        self, message: str, session_id: str, *, response_mode: str = "text",
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> AgentResult:
         """
         Process a user message. Each request is stateless towards the model
         (no conversation history is sent) to avoid poisoning from partial
@@ -1388,6 +1437,10 @@ class Agent(ToolExecutor):
         ``response_mode="voice"``: the reply will be spoken. The voice skill is
         put in the system prompt, and ``spoken_text`` holds the reply without
         markdown, URLs, IDs or SQL, cut at a sentence end.
+
+        ``on_event`` is called from this thread as things happen, with dicts of
+        type "skill", "job_created", "tool" and "ui". Its exceptions are logged
+        and ignored.
         """
         if response_mode not in RESPONSE_MODES:
             raise ValueError(f"response_mode must be one of {RESPONSE_MODES}, not {response_mode!r}")
@@ -1396,9 +1449,10 @@ class Agent(ToolExecutor):
             return AgentResult(text="Please enter a message.")
 
         self.sessions.get_or_create(session_id)
-        ctx = _RequestContext(session_id=session_id, now=self.clock(), response_mode=response_mode)
+        ctx = _RequestContext(session_id=session_id, now=self.clock(), response_mode=response_mode,
+                              on_event=on_event)
         if response_mode == "voice":
-            ctx.skills_loaded.append(VOICE_SKILL)
+            _skill_loaded(ctx, VOICE_SKILL)
         note = self._pending_note(session_id)
         model_message = f"{note}\n\nUser message: {message}" if note else message
 
@@ -1435,8 +1489,11 @@ class Agent(ToolExecutor):
             created_jobs=list(ctx.created_jobs),
         )
 
-    def chat(self, message: str, session_id: str, *, response_mode: str = "text") -> Dict[str, Any]:
-        return self.run(message, session_id, response_mode=response_mode).to_api_dict()
+    def chat(
+        self, message: str, session_id: str, *, response_mode: str = "text",
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        return self.run(message, session_id, response_mode=response_mode, on_event=on_event).to_api_dict()
 
 
 # -- Default (production) agent, built lazily on first use --
@@ -1535,9 +1592,12 @@ def get_default_tools() -> ToolExecutor:
         return _default_tools
 
 
-def chat(message: str, session_id: str, *, response_mode: str = "text") -> dict:
-    """Entry point used by POST /api/chat: AgentResult.to_api_dict()."""
+def chat(
+    message: str, session_id: str, *, response_mode: str = "text",
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> dict:
+    """Entry point used by POST /api/chat and /api/chat/stream: AgentResult.to_api_dict()."""
     agent = get_default_agent()
     if agent is None:
         return AgentResult(text=_NOT_CONFIGURED_TEXT).to_api_dict()
-    return agent.chat(message, session_id, response_mode=response_mode)
+    return agent.chat(message, session_id, response_mode=response_mode, on_event=on_event)

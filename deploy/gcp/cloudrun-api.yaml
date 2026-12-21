@@ -70,6 +70,17 @@ spec:
               value: id_token
             - name: GEMINI_MODEL
               value: ${GEMINI_MODEL}
+            # Voice endpoints: no built-in defaults, empty = off.
+            - name: GEMINI_STT_MODEL
+              value: ${GEMINI_STT_MODEL}
+            - name: GEMINI_STT_FALLBACK_MODEL
+              value: ${GEMINI_STT_FALLBACK_MODEL}
+            - name: GEMINI_TTS_MODEL
+              value: ${GEMINI_TTS_MODEL}
+            - name: GEMINI_TTS_FALLBACK_MODEL
+              value: ${GEMINI_TTS_FALLBACK_MODEL}
+            - name: GEMINI_TTS_VOICE
+              value: ${GEMINI_TTS_VOICE}
             - name: GEMINI_API_KEY
               valueFrom:
                 secretKeyRef:

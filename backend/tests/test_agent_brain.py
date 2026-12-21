@@ -870,7 +870,7 @@ def test_chat_without_api_key(monkeypatch):
     monkeypatch.setattr(brain, "_default_agent", None)
     assert brain.chat("ndvi firenze", "s1") == {
         "text": "AI agent is not configured. Set GEMINI_API_KEY.", "job_id": None, "bbox": None, "query": None,
-        "skills_loaded": [], "tool_trace": [], "spoken_text": None,
+        "skills_loaded": [], "tool_trace": [], "spoken_text": None, "model": None,
     }
 
 
@@ -879,7 +879,7 @@ def test_chat_uses_injected_default_agent(monkeypatch):
     monkeypatch.setattr(brain, "_default_agent", h.agent)
     assert brain.chat("ciao", "s1") == {
         "text": "ciao", "job_id": None, "bbox": None, "query": None,
-        "skills_loaded": [], "tool_trace": [], "spoken_text": None,
+        "skills_loaded": [], "tool_trace": [], "spoken_text": None, "model": "model-a",
     }
 
 

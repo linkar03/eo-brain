@@ -54,6 +54,7 @@ To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
 - [Index values: how much green, how much water](#index-values-how-much-green-how-much-water)
 - [Flood and LISA: zones and areas](#flood-and-lisa-zones-and-areas)
 - [Voice input: the gesture](#voice-input-the-gesture)
+- [Voice and streaming endpoints](#voice-and-streaming-endpoints)
 - [The deterministic boundary](#the-deterministic-boundary)
 - [The data agent and its isolation model](#the-data-agent-and-its-isolation-model)
 - [Quickstart (docker compose)](#quickstart-docker-compose)
@@ -366,6 +367,43 @@ Either way, the microphone does not stay open because the prompt took the releas
 
 **Threshold.** 300 ms separates a tap from a hold. A deliberate tap is a fraction of that, and holding to say even one word takes longer. Listening starts on the press, so the threshold costs no words either way: it only decides what the release does.
 
+## Voice and streaming endpoints
+
+The API can also transcribe speech, speak a reply and stream a chat turn, with Gemini models. **The web app does not use these endpoints yet**: its microphone is still the browser's own recogniser, described above.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /api/transcribe` | Multipart field `audio` (webm, ogg, wav or mp4, at most 10 MB), optional `?lang=auto\|it\|en` and `?model=` (one of the configured models). Returns `text`, `model` and `latency_ms`. |
+| `POST /api/tts` | JSON `text` and optional `voice` (`Charon` or `Aoede`). Streams raw PCM: 16-bit little-endian, mono, 24 kHz. At most 600 characters once markdown, URLs, IDs and SQL are removed. |
+| `POST /api/chat/stream` | The same request as `POST /api/chat`, answered as NDJSON, one event per line, while the agent works. |
+| `GET /api/status` | What is up and what is configured: database, agent, data agent, MCP Toolbox, speech models, voices, skills. It makes no model call, and the Toolbox state can be 30 seconds old. |
+
+**Transcription** (`eo_brain/api/stt.py`).
+
+- The prompt carries a glossary of the app's terms, and code writes the acronyms in one form afterwards ("n d v i" becomes `NDVI`, "sentinel due" becomes `Sentinel-2`, a cut "NDW" becomes `NDWI`).
+- The model is told to answer `[silence]` when nobody speaks, and that answer becomes an empty text. On 2026-12-21 `gemini-3.5-transcribe` and `gemini-transcribe-1` returned nothing on two seconds of silence and of noise. Other models may invent speech: `scripts/check_models.py` tests a model on silence.
+- `gemini-4-*` models are never used here, whatever `.env` says, because they invent speech on silence.
+- The text goes back to the client. It is not sent to the agent.
+
+**Speech** (`eo_brain/api/tts.py`).
+
+- The first audio chunk is awaited before the response starts, so a failure is a plain 502 and not a broken stream.
+- Once audio has been sent the model does not change: an error after that point ends the stream early. Only complete replies are cached (the last 64, in memory).
+
+Both try the configured model, then the fallback. A model that answers 429 is tried last for the next 10 minutes. Without a model or a key they answer 503.
+
+**The chat stream** (`eo_brain/api/chat_stream.py`) sends these events:
+
+| `type` | When | Fields |
+|---|---|---|
+| `skill` | A skill (`L2`) or one of its references (`L3`) was read | `name`, `level`, and `reference` for `L3` |
+| `tool` | An action tool answered | `name`, `source`, `ok`, `ms` |
+| `ui` | A job was launched or a stored analysis was loaded: the map can move now | `job_id`, `bbox`, `load_layer` (tile URLs of a stored analysis, `null` for a new job) |
+| `done` | Last line | the `/api/chat` reply: `text`, `job_id`, `bbox`, `query`, `session_id`, plus `spoken_text`, `skills_loaded`, `tool_trace`, `model` |
+| `error` | Last line, instead of `done` | `detail` |
+
+A launched job starts when its row is written, not when the model has finished its reply, and it runs to the end if the client disconnects. `POST /api/chat` and the stream accept `response_mode: "voice"`: the reply is worded for listening, and `spoken_text` holds it without markup, ready for `/api/tts`.
+
 ## The deterministic boundary
 
 The model only turns free text into a tool name and arguments, or into SQL for the data agent.
@@ -577,6 +615,9 @@ Without `GEMINI_API_KEY` the chat answers that the agent is not configured. The 
 | `GEMINI_API_KEY` | api | Enables the agents. |
 | `GEMINI_MODEL` | api | Primary model id. Empty means the default in `providers/gemini.py`. |
 | `GEMINI_FALLBACK_MODELS` | api | Comma-separated fallback chain, tried in order. |
+| `GEMINI_STT_MODEL`, `GEMINI_STT_FALLBACK_MODEL` | api | Speech-to-text models of `/api/transcribe`. No default: empty means off. `gemini-4-*` is ignored. |
+| `GEMINI_TTS_MODEL`, `GEMINI_TTS_FALLBACK_MODEL` | api | Text-to-speech models of `/api/tts`. No default: empty means off. |
+| `GEMINI_TTS_VOICE` | api | Default voice, `Charon` or `Aoede` (default `Charon`). |
 | `AGENT_DB_PASSWORD` | db init, api | Password of `agent_reader`. |
 | `AGENT_DATABASE_URL` | api | The data agent's own connection, as `agent_reader`, also used by `run_catalog_query` when Toolbox is down. compose builds it for you. |
 | `MCP_TOOLBOX_URL` | api | MCP Toolbox for Databases (`run_catalog_query`); compose sets `http://toolbox:5000`. Unset: the catalog queries run in the api only. |
@@ -723,7 +764,7 @@ The app depends on the external services below, each under its own terms. The co
 
 ### Speech recognition (in the browser, voice input only)
 
-The app sends no audio anywhere itself: it asks the browser's `SpeechRecognition` for text, and the browser decides where the recognition runs. MDN: "On some browsers, speech recognition uses a server-based recognition engine by default. Your audio is sent to a web service for recognition processing" ([SpeechRecognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition), [Using the Web Speech API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Speech_API/Using_the_Web_Speech_API); read 2026-11-27).
+The web app sends no audio anywhere itself (the API's own [voice endpoints](#voice-and-streaming-endpoints) do, when a client calls them): it asks the browser's `SpeechRecognition` for text, and the browser decides where the recognition runs. MDN: "On some browsers, speech recognition uses a server-based recognition engine by default. Your audio is sent to a web service for recognition processing" ([SpeechRecognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition), [Using the Web Speech API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Speech_API/Using_the_Web_Speech_API); read 2026-11-27).
 
 - **Chrome sends the audio to Google.** Chromium's network annotation for this request says: "Audio is sent to Google's servers (upstream) and text is returned (downstream)", to `https://www.google.com/speech-api/full-duplex/v1` ([source](https://chromium.googlesource.com/chromium/src/+/main/content/browser/speech/network_speech_recognition_engine_impl.cc)). The microphone permission is asked per site.
 - **Edge:** Microsoft's [SpeechRecognition page](https://learn.microsoft.com/en-us/microsoft-edge/web-ai/speech-recognition-api) (updated 2026-11-23) describes only Edge's on-device model, available in Edge Canary or Dev behind a flag. It does not say where stable Edge sends the audio by default.
@@ -759,7 +800,7 @@ The app sends no audio anywhere itself: it asks the browser's `SpeechRecognition
 
 ### LLM API
 
-- **Google Gemini API** (`GEMINI_API_KEY`) runs both agents.
+- **Google Gemini API** (`GEMINI_API_KEY`) runs both agents and the voice endpoints.
   - Terms: the [Gemini API Additional Terms of Service](https://aistudio.google.com/docs/terms) (effective 23 March 2026).
   - On unpaid services, Google uses submitted content and responses "to provide, improve, and develop" its products, and "human reviewers may read, annotate, and process your API input and output". Access counts as paid only through a Cloud project with an active billing account; on paid services, prompts and responses are not used to improve Google's products.
   - "You must be 18 years of age or older to use the APIs."
@@ -767,7 +808,8 @@ The app sends no audio anywhere itself: it asks the browser's `SpeechRecognition
   - What the app sends to it:
     - the chat messages;
     - the orchestrator's tool results, including geocoded places, job status and the rows the data agent returned;
-    - the data agent's prompt, generated from the database comments on the views and columns.
+    - the data agent's prompt, generated from the database comments on the views and columns;
+    - the audio posted to `/api/transcribe` and the text posted to `/api/tts`.
 
 ## Tests
 
@@ -814,14 +856,19 @@ These need no network, no database and no LLM. They cover:
   - the instructions: their length, and their rules being the orchestrator's own (core rules and skill key rules);
   - the skills as resources, in both eras (`tests/test_skills.py`);
 - the analytics catalog (`tests/test_toolbox_client.py`): the rules of `mcp-toolbox/tools.yaml` (read-only annotations, agent views only, no geometry out, every `LIMIT` a parameter capped at 100), the chat tool spec against it, argument checks, the MCP client against a stand-in Toolbox over HTTP (headers, errors, SSE, timeouts, the availability cache, ID tokens), the fallback to the in-process executor, `run_catalog_query` and `load_existing_analysis` in the chat and over `/mcp`;
-- the enterprise pack (`tests/test_adk_structure.py`), read as source without `google-adk`: what `enterprise/adk_agent/agent.py` exports and wires, the skill folders it loads, the callbacks' parameter names, and the Cloud Run manifests in `deploy/gcp/`.
+- the enterprise pack (`tests/test_adk_structure.py`), read as source without `google-adk`: what `enterprise/adk_agent/agent.py` exports and wires, the skill folders it loads, the callbacks' parameter names, and the Cloud Run manifests in `deploy/gcp/`;
+- the voice endpoints without HTTP, on a stand-in for the Gemini client:
+  - speech-to-text (`tests/test_stt.py`): the prompt and its glossary, the audio types and the size cap, the fallback and the 10-minute cooldown after a 429, `gemini-4-*` refused, silence giving an empty text, the spelling of the acronyms and the ordinary words that must not change;
+  - text-to-speech (`tests/test_tts.py`): chunks in order, a WAV header removed, the first-chunk rule, the cache, a stream the client abandons;
+  - the chat stream and the status (`tests/test_chat_stream.py`): the events of a request and their order, an event delivered while the agent is still working, a job started once and even when the client has gone, each state of `/api/status`.
 
 ```bash
 python -m pytest -q tests/test_agent_*.py tests/test_evals.py \
     tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py \
     tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py \
     tests/test_mcp_server.py tests/test_skills.py \
-    tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py
+    tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py \
+    tests/test_stt.py tests/test_tts.py tests/test_chat_stream.py
 ```
 
 One test in `tests/test_scenes.py` and one in `tests/test_distribution.py` need pyproj (in `requirements.txt`) and are skipped without it; the original suite below runs them.
@@ -873,12 +920,14 @@ The original tests, plus the tile-server tests, need the full `requirements.txt`
   - the body cap, `GET` and `DELETE`, a wrong content type, `/mcp` left out of the OpenAPI schema;
   - a launch in either era scheduled with the request a chat job gets, a rejected launch scheduling nothing, the chat scheduling through the same helper;
   - a server that cannot be built answered with 503;
-  - the default server answering without `GEMINI_API_KEY`.
+  - the default server answering without `GEMINI_API_KEY`;
+- the voice and streaming endpoints on the real app (`tests/test_voice_http.py`): the four routes, their error statuses, the headers a browser may read, and `POST /api/chat` still accepting the old request.
 
 ```bash
 python -m pytest -q tests/test_algorithms.py tests/test_api.py tests/test_datacube.py tests/test_vectorize.py \
     tests/test_tiles.py tests/test_scenes.py tests/test_distribution.py tests/test_pipeline_distribution.py \
-    tests/test_severity_areas.py tests/test_pipeline_severity_areas.py tests/test_mcp_http.py
+    tests/test_severity_areas.py tests/test_pipeline_severity_areas.py tests/test_mcp_http.py \
+    tests/test_voice_http.py
 ```
 
 They need no network and no database, and CI runs them on Python 3.11 with `requirements.txt` (third job). `tests/test_integration.py` is marked `integration` and calls real STAC APIs; it is not part of that command and is not run in CI.
@@ -1145,6 +1194,7 @@ rows; that case passes on both models in the runs above.
   - In Chrome the audio goes to Google's speech service; the on-device mode is not used.
   - Recognition quality, place names included, is whatever the browser's recogniser gives. Nothing about it is evaluated: the evals and tests cover typed text, and the frontend tests use a scripted recogniser. You correct the text before sending.
   - The push-to-talk edge cases (the permission prompt, a cancelled touch, the window losing focus) are handled through the events a browser fires for them (`pointercancel`, `blur`, `visibilitychange`, the recogniser's `start`). They are tested with simulated events, not in real browsers; how each browser's permission prompt actually takes the pointer or the focus has not been checked.
+- **The voice endpoints have no quality figures.** Transcription and speech have been tried on single phrases, not evaluated: there is no word error rate, and no test with accents or background noise. The index names sound alike: on 2026-12-21, on synthetic speech, one phrase with NDWI was transcribed as NDVI. Read the text before it is sent. Like the rest of the API they have no authentication, and each call spends the Gemini key.
 - **Builds are not pinned.** The frontend has no lockfile (`package-lock.json` is git-ignored), and `requirements.txt` sets lower bounds only, except for sqlglot. Each build resolves the newest matching versions. This is how two tile endpoints broke: the requirement allowed rio-tiler 6, the image resolved 9.4.14, and the API had changed in 7.0. The third CI job installs the newest versions on every run, so drift of this kind now fails CI instead of the running app.
 
 ## Repository layout
@@ -1153,7 +1203,7 @@ rows; that case passes on both models in the runs above.
 backend/
   eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, executor, analytics catalog and Toolbox client (toolbox_client.py), providers, validators, geocoder
   eo_brain/algorithms/   NDVI / NDWI / MNDWI / flood / LISA, vectorisation
-  eo_brain/api/          FastAPI app, raster tiles, vector tiles, the MCP endpoint (mcp.py: Origin guard, adapter)
+  eo_brain/api/          FastAPI app, raster tiles, vector tiles, the MCP endpoint (mcp.py: Origin guard, adapter), speech (stt.py, tts.py), the chat stream (chat_stream.py), status.py
   eo_brain/mcp/          the MCP protocol, written by hand: both eras, sessions, tools (server.py); Origin rules, framing (transport.py)
   eo_brain/core/         STAC providers, the Dask data cube, scene selection (scenes.py), coverage (coverage.py), radiometry (radiometry.py), index value intervals (distribution.py), flood and LISA class areas (severity_areas.py)
   eo_brain/db/           schema (jobs, alert polygons, index value intervals, class areas), agent views, agent role, repositories

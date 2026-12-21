@@ -11,12 +11,13 @@ import asyncio
 import logging
 import uuid as uuid_mod
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from contextlib import asynccontextmanager
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 import dask
 import numpy as np
@@ -50,6 +51,10 @@ from eo_brain.api.cog import save_severity_cog, cleanup_job_cogs, save_ndvi_cog,
 from eo_brain.algorithms.vectorize import vectorize_cog, VectorizeConfig
 from eo_brain.db.vector_repo import vector_repo
 from eo_brain.api.mcp import McpEndpoint, McpOriginGuard
+from eo_brain.api import stt, tts
+from eo_brain.api.chat_stream import chat_events, done_event, ndjson_line
+from eo_brain.api.status import collect_status
+from eo_brain.api.voice_models import VoiceError
 
 # Lazy agent loader to avoid double-import issues with uvicorn --reload.
 # Instead of importing at module level (which runs twice and can leave
@@ -180,7 +185,9 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
+    # Read by the web app to play the audio of /api/tts.
+    expose_headers=["X-TTS-Sample-Rate", "X-TTS-Voice"],
 )
 # Added after CORS, so it runs before it: /mcp refuses non-local origins
 # before the "*" policy above can answer (see eo_brain/api/mcp.py).
@@ -260,6 +267,7 @@ class JobStatusResponse(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: Optional[str] = None
+    response_mode: Literal["text", "voice"] = "text"
 
 
 class QueryPayload(BaseModel):
@@ -284,6 +292,15 @@ class ChatResponse(BaseModel):
     session_id: str
     bbox: Optional[List[float]] = None
     query: Optional[QueryPayload] = None
+    spoken_text: Optional[str] = None  # response_mode "voice"
+    skills_loaded: List[str] = Field(default_factory=list)
+    tool_trace: List[Dict[str, Any]] = Field(default_factory=list)
+    model: Optional[str] = None
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(..., max_length=10_000)
+    voice: Optional[str] = None
 
 
 # --- Shared Helpers ---
@@ -768,6 +785,21 @@ async def delete_job(job_id: str):
 
 # --- Agent Chat Endpoint ---
 
+_AGENT_UNAVAILABLE_TEXT = "AI agent is not available. Check server logs for details."
+
+
+class _ClosingStream(StreamingResponse):
+    """A streaming reply that closes its source when the client goes away, not at garbage collection."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                await close()
+
+
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat_endpoint(req: ChatRequest):
     """
@@ -781,7 +813,7 @@ async def chat_endpoint(req: ChatRequest):
     if agent_chat is None:
         logger.warning("Chat request received but agent is unavailable")
         return ChatResponse(
-            text="AI agent is not available. Check server logs for details.",
+            text=_AGENT_UNAVAILABLE_TEXT,
             job_id=None,
             session_id=session_id,
         )
@@ -790,7 +822,7 @@ async def chat_endpoint(req: ChatRequest):
 
     try:
         result = await asyncio.to_thread(
-            agent_chat, message=req.message, session_id=session_id
+            agent_chat, message=req.message, session_id=session_id, response_mode=req.response_mode
         )
     except Exception as e:
         logger.error(f"Agent chat failed: {e}", exc_info=True)
@@ -811,7 +843,65 @@ async def chat_endpoint(req: ChatRequest):
         session_id=session_id,
         bbox=result.get("bbox"),
         query=result.get("query"),
+        spoken_text=result.get("spoken_text"),
+        skills_loaded=result.get("skills_loaded") or [],
+        tool_trace=result.get("tool_trace") or [],
+        model=result.get("model"),
     )
+
+
+@app.post("/api/chat/stream")
+async def chat_stream_endpoint(req: ChatRequest):
+    """The same request as /api/chat, answered as NDJSON while the agent works (eo_brain/api/chat_stream.py)."""
+    session_id = req.session_id or str(uuid_mod.uuid4())
+    agent_chat = _get_agent_chat()
+
+    if agent_chat is None:
+        logger.warning("Chat request received but agent is unavailable")
+        body = iter([ndjson_line(done_event({"text": _AGENT_UNAVAILABLE_TEXT}, session_id))])
+    else:
+        logger.info(f"Chat stream request: session={session_id[:8]}...")
+        body = chat_events(agent_chat, message=req.message, session_id=session_id,
+                           response_mode=req.response_mode, schedule=_schedule_pending_job)
+    return _ClosingStream(body, media_type="application/x-ndjson",
+                          headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
+# --- Voice and status ---
+
+@app.exception_handler(VoiceError)
+async def voice_error_handler(request: Request, exc: VoiceError) -> JSONResponse:
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status)
+
+
+@app.post("/api/transcribe")
+async def transcribe_endpoint(
+    audio: UploadFile = File(...), model: Optional[str] = None, lang: str = "auto"
+):
+    # One byte over the cap is enough to refuse it, without loading the rest.
+    data = await audio.read(stt.MAX_AUDIO_BYTES + 1)
+    result = await stt.transcribe(data, audio.content_type, model=model or None, lang=lang)
+    return {"text": result.text, "model": result.model, "latency_ms": result.latency_ms}
+
+
+@app.post("/api/tts")
+async def tts_endpoint(req: TtsRequest):
+    voice, audio = await tts.speak(req.text, req.voice)
+    return _ClosingStream(audio, media_type=tts.MEDIA_TYPE, headers={
+        "X-TTS-Sample-Rate": str(tts.SAMPLE_RATE), "X-TTS-Voice": voice, "Cache-Control": "no-store",
+    })
+
+
+def _check_database() -> None:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+
+
+@app.get("/api/status")
+async def status_endpoint():
+    return await collect_status(agent_loaded=_get_agent_chat() is not None, check_database=_check_database)
 
 
 # --- MCP endpoint (eo_brain/mcp/server.py) ---
