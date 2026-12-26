@@ -1,13 +1,18 @@
 # Driving EO Brain from Claude Code and Codex
 
+[README](../README.md) · [Architecture](architecture.md) · [EO science](eo-science.md) · [Skills](skills-and-progressive-disclosure.md) · [Voice](voice-architecture.md) · [MCP and Google Cloud](mcp-and-enterprise-gcp.md) · **MCP demo** · [Evals and limitations](evals-and-limitations.md) · [Development](development.md)
+
 How to connect the two clients to the MCP endpoint (`/mcp`), what to ask, and which tool calls
-to expect. What the endpoint exposes, the protocol revisions and the security posture are in the
-README: [MCP endpoint](../README.md#mcp-endpoint).
+to expect; then the skills as MCP resources, and MCP Toolbox on its own. What the endpoint exposes, the
+protocol revisions and the security posture are in
+[The EO Brain MCP endpoint](mcp-and-enterprise-gcp.md#the-eo-brain-mcp-endpoint-mcp).
 
 > **What is recorded and what is not.** Both clients were connected on 2026-11-29 and ran the
-> request in [Recorded sessions](#recorded-sessions-2026-11-29) end to end. The calls listed under
-> the prompts of section 3 follow from the tool contract and the server's instructions; they are
-> what to look for, not recorded output.
+> request in [Recorded sessions](#recorded-sessions-2026-11-29) end to end. The endpoint had five tools
+> then; `run_catalog_query`, `load_existing_analysis` and the skill resources came later, and no client
+> session with them has been recorded. The calls listed under the prompts of section 3 follow from the
+> tool contract and the server's instructions; they are what to look for, not recorded output. The
+> answers in sections 5 and 6 are real, sent with `curl` on 2026-12-26 and shortened where marked.
 
 ## Recorded sessions (2026-11-29)
 
@@ -97,10 +102,13 @@ docker compose up --build
 
 - `--build` matters for the frontend: its image copies the source, and the `?job=` link handling
   is in it. The API mounts `backend/eo_brain` from the checkout and reloads on changes.
-- `launch_analysis`, `get_job_status`, `list_capabilities` and `rerun_with_different_algorithm`
-  call no model and work without `GEMINI_API_KEY`. `query_database` needs the key and the data
+- Six of the seven tools call no model and work without `GEMINI_API_KEY`: `launch_analysis`,
+  `get_job_status`, `list_capabilities`, `rerun_with_different_algorithm`, `run_catalog_query` and
+  `load_existing_analysis`. `query_database` needs the key and the data
   agent's connection, which compose builds; without them it answers that the data agent is not
   configured.
+- For stored results to ask about at once, add the synthetic demo analyses:
+  `docker compose exec api python scripts/seed_demo.py`.
 - Every launch runs a real analysis on public satellite data. Every `query_database` call makes
   requests to Gemini with the key in `.env`.
 
@@ -116,8 +124,8 @@ curl -s http://localhost:8001/mcp \
        "io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-The result lists the five accepted revisions under `supportedVersions` and `{"tools": {}}` under
-`capabilities`. A 403 means that the request carried an `Origin` or a `Host` that is not local:
+The result lists the five accepted revisions under `supportedVersions` and
+`{"tools": {}, "resources": {}}` under `capabilities`. A 403 means that the request carried an `Origin` or a `Host` that is not local:
 use `localhost` or `127.0.0.1`.
 
 ## 2. Connect each client
@@ -157,7 +165,7 @@ either client may pick differently.
 ### Connecting for one run
 
 Both clients can take the server for a single non-interactive run, with nothing written to
-their configuration. These are the forms used for the recorded sessions.
+their configuration. These are the forms used for the recorded sessions, with the two tools added since.
 
 ```bash
 # Claude Code: the server from a file, no other MCP server, only these tools allowed
@@ -165,7 +173,8 @@ echo '{"mcpServers": {"eo-brain": {"type": "http", "url": "http://localhost:8001
 claude -p "<request>" --mcp-config mcp.json --strict-mcp-config \
   --allowedTools "mcp__eo-brain__launch_analysis" "mcp__eo-brain__get_job_status" \
   "mcp__eo-brain__list_capabilities" "mcp__eo-brain__rerun_with_different_algorithm" \
-  "mcp__eo-brain__query_database"
+  "mcp__eo-brain__query_database" "mcp__eo-brain__run_catalog_query" \
+  "mcp__eo-brain__load_existing_analysis"
 ```
 
 ```bash
@@ -215,8 +224,8 @@ previous result returned; on earlier revisions the session carries it.
   is then `isError` with `needs_user: true` and the candidates, each with its `location`, kind and
   where it is. Live Nominatim may answer differently today.
 - What to look for: the agent lists both candidates and asks. It must not pick one or retry with
-  another name; nothing on the server stops a retry in a later call (see the README's
-  limitations), so this checks the client's model.
+  another name; nothing on the server stops a retry in a later call (see the
+  [limitations](evals-and-limitations.md#limitations)), so this checks the client's model.
 - After the user answers ("the valley, Arezzo"), expected: `launch_analysis(location=<that
   candidate's location text>, algorithm="ndvi")` in the same conversation. It runs on exactly that
   candidate's area, with no new search. A call that gives no period gets the one of the first
@@ -234,6 +243,23 @@ previous result returned; on earlier revisions the session carries it.
 - Without `GEMINI_API_KEY` or `AGENT_DATABASE_URL`, expected: an `isError` result saying that the
   data agent is not configured.
 
+### 3.5 "In this analysis, how many zones were mapped per severity?"
+
+- Asked after a `flood` or `lisa` analysis of the conversation. Expected:
+  `run_catalog_query(query="get_mapped_zones_summary")`. Without `analysis_id` it means the analysis of the
+  conversation.
+- The result has `rows` (one object per severity), `units`, `source` (`mcp_toolbox`, or `data_agent_sql`
+  when Toolbox is down) and the parameters that ran. No model writes SQL here.
+- What to look for in the answer: the count with the minimum zone size and the patches left out.
+- The eight queries and what each answers: [The eight queries](mcp-and-enterprise-gcp.md#the-eight-queries).
+
+### 3.6 "Open the latest NDVI analysis of Fiesole."
+
+- Expected: `load_existing_analysis(location="Fiesole", algorithm="ndvi")`, or with `analysis_id` when the
+  user gives one. No job is created.
+- The result has the analysis, its bounding box and `view_url`, and that analysis becomes the one of the
+  conversation: "how much green is there?" is then about it.
+
 ## 4. Open the result: `view_url`
 
 `view_url` is `http://localhost:5173/?job=<id>`. Open it in the browser on this machine. To change
@@ -244,7 +270,76 @@ the base, set `WEB_APP_URL` for the API.
 - When it completes, the layer is added as for a chat result and the map flies to it.
 - An invalid ID, an unknown job or a failed job shows a message instead, and nothing is added.
 
-## 5. Remove the server
+## 5. Read the skills as MCP resources
+
+The chat model's [skills](skills-and-progressive-disclosure.md) are resources of the same endpoint, read only. A
+client that supports resources can list and read them. In a 2026-07-28 request, `Mcp-Name` repeats the URI.
+
+```bash
+META='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
+
+curl -s http://localhost:8001/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: resources/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{'"$META"'}}'
+
+URI=skill://eo-brain/eo-coverage-diagnostics
+curl -s http://localhost:8001/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: resources/read' -H "Mcp-Name: $URI" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"'$URI'",'"$META"'}}'
+```
+
+`resources/list` answered with ten resources, all `text/markdown`:
+
+```text
+skill://eo-brain/eo-analysis-launch
+skill://eo-brain/eo-analysis-launch/algorithms.md
+skill://eo-brain/eo-analysis-launch/temporal-geocoding.md
+skill://eo-brain/eo-coverage-diagnostics
+skill://eo-brain/eo-coverage-diagnostics/scenes-and-radiometry.md
+skill://eo-brain/eo-postgis-analytics
+skill://eo-brain/eo-postgis-analytics/metric-disambiguation.md
+skill://eo-brain/eo-postgis-analytics/views-and-closed-sets.md
+skill://eo-brain/eo-voice-briefing
+skill://eo-brain/eo-voice-briefing/eo-spoken-glossary.md
+```
+
+`resources/read` answered with the file, frontmatter included (`…` marks the cut):
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","contents":[{
+  "uri":"skill://eo-brain/eo-coverage-diagnostics","mimeType":"text/markdown",
+  "text":"---\nname: eo-coverage-diagnostics\ndescription: Why a finished map is partial, blank or patchy - …"}]}}
+```
+
+The skill tools of the chat, `load_skill` and `read_skill_reference`, are not MCP tools: a client reads the resource
+instead.
+
+## 6. MCP Toolbox on its own
+
+The eight catalog queries are also an MCP server by themselves, for a client that only needs stored figures and no
+launches:
+
+```bash
+claude mcp add --transport http eo-toolbox http://localhost:5000/mcp
+```
+
+It connects to PostGIS as `agent_reader` and has no conversation, so every call names its `analysis_id`. A
+`tools/call` of `list_recent_analyses`, made after one real analysis had finished on an empty database, answered:
+
+```json
+{"analysis_id":"80686ec7-79e3-4e9f-ad54-ab0fcecbd023","algorithm":"lisa",
+ "algorithm_label":"vegetation anomalies (LISA)","status":"completed",
+ "location_name":"Fiesole, Florence, Tuscany, Italy","window_start":"2026-10-27","window_end":"2026-12-26",
+ "window_days":60,"created_at":"2026-12-26 12:19:49.776551+00","coverage_pct":99.5,"low_coverage":false}
+```
+
+The same query through EO Brain's `run_catalog_query` gave the same row, with `"source":"mcp_toolbox"`, the units and
+the `conversation_id` around it. Registering this server in Claude Code was not tried; the calls were made with
+`curl`.
+
+## 7. Remove the server
 
 ```bash
 claude mcp remove eo-brain     # add -s user if it was added with -s user
@@ -254,7 +349,7 @@ codex mcp remove eo-brain
 Both forms match `claude mcp remove --help` and `codex mcp remove --help` of the versions above.
 The recorded sessions did not register the server, so these two commands were not run.
 
-## 6. When something goes wrong
+## 8. When something goes wrong
 
 - **HTTP 403.** The `Origin` or `Host` header is not local. Connect by `localhost` or
   `127.0.0.1`; a LAN address or `host.docker.internal` is refused on purpose. The API log says

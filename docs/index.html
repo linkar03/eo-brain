@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EO Brain: ask the map, check the answer</title>
+  <meta name="description" content="Say or type a question about a place. EO Brain runs a Sentinel-2 analysis, draws it on the map, and answers with figures you can trace back to the query that produced them.">
+  <meta name="theme-color" content="#020617">
+  <link rel="canonical" href="https://linkar03.github.io/eo-brain/">
+  <meta property="og:title" content="EO Brain: ask the map, check the answer">
+  <meta property="og:description" content="Say or type a question about a place. EO Brain runs a Sentinel-2 analysis, draws it on the map, and answers with figures you can trace back to the query that produced them.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://linkar03.github.io/eo-brain/">
+  <meta property="og:image" content="https://linkar03.github.io/eo-brain/images/eo-brain-cockpit.webp">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23020617'/%3E%3Cg fill='none' stroke='%2367e8f9' stroke-width='2'%3E%3Ccircle cx='16' cy='16' r='9'/%3E%3Cpath d='M7 16h18M16 7c-6 5-6 13 0 18M16 7c6 5 6 13 0 18'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+  <script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="nav">
+    <div class="wrap">
+      <a class="wordmark" href="#main">EO BRAIN</a>
+      <nav aria-label="Sections">
+        <a href="#voice">Voice</a>
+        <a href="#skills">Skills</a>
+        <a href="#database">Database</a>
+        <a href="#deploy">Deploy</a>
+        <a href="#walkthrough">Walkthrough</a>
+        <a href="#docs">Docs</a>
+      </nav>
+      <a class="nav-repo" href="https://github.com/linkar03/eo-brain">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <div class="hero wrap">
+      <h1>Ask the map. Check the answer.</h1>
+      <p class="lead">Say or type a question about a place. EO Brain runs a Sentinel-2 analysis, draws it on the map, and answers with figures you can trace back to the query that produced them.</p>
+      <p class="muted">Two LLM agents do the talking. Code, not the model, decides what runs.</p>
+      <div class="actions">
+        <a class="button primary" href="https://github.com/linkar03/eo-brain">GitHub repository</a>
+        <a class="button" href="https://github.com/linkar03/eo-brain#quickstart">Quickstart</a>
+        <a class="button" href="https://github.com/linkar03/eo-brain/blob/main/docs/architecture.md">Architecture docs</a>
+      </div>
+      <figure>
+        <a href="images/eo-brain-cockpit.webp">
+          <img src="images/eo-brain-cockpit.webp" width="3200" height="2000" alt="The EO Brain web app: an NDVI layer over Fiesole on a full-screen map, the voice button at the bottom, and the chat drawer open on a reply with its Agent Inspector: skills read, the MCP Toolbox call, and the row behind the figure.">
+        </a>
+        <figcaption>A real session, 26 December 2026, on real Sentinel-2 data: 5 acquisition days, 99.5% of the area covered. The requests were typed. The table is scrolled to the threshold column. Contains modified Copernicus Sentinel data 2026. <a href="https://www.openstreetmap.org/copyright">Map © OpenStreetMap contributors</a>.</figcaption>
+      </figure>
+    </div>
+
+    <section class="results" aria-label="Verified results">
+      <div class="wrap">
+        <p class="muted">Measured on 26 December 2026 with gemini-3.6-flash, one live run per suite.</p>
+        <ul class="stats">
+          <li><strong>166/167</strong> tool-calling cases</li>
+          <li><strong>97/97</strong> text-to-SQL and adversarial cases</li>
+          <li><strong>44/46</strong> whole conversations</li>
+          <li><strong>1,709</strong> offline tests passed (23 skipped)</li>
+        </ul>
+        <p class="small">Two of the three suites did not pass: a suite passes only when every case does. The three misses are described in the <a href="https://github.com/linkar03/eo-brain/blob/main/docs/evals-and-limitations.md">evaluation notes</a>. CI has three more jobs: database (125 tests), original suite (259) and frontend (128).</p>
+      </div>
+    </section>
+
+    <section id="voice" class="wrap">
+      <h2>Talk to the map</h2>
+      <p class="intro">Hold Space, say what you want to see, release. The map moves as soon as the analysis is launched, before the reply is finished.</p>
+      <dl class="features">
+        <div><dt>Speech in</dt><dd>Your recording goes to a Gemini speech-to-text model with a glossary of Earth observation terms. gemini-4 models are excluded in code, because they invent speech on silence.</dd></div>
+        <div><dt>One question, asked by code</dt><dd>Spelt out in Italian, NDVI and NDWI sound almost the same. A dictated request that names only the acronym launches nothing until you say vegetation or water.</dd></div>
+        <div><dt>Speech out</dt><dd>Replies stream back as 24 kHz PCM and play while they are generated. Start talking and the voice stops.</dd></div>
+        <div><dt>One button</dt><dd>Red while it listens, cyan while the agent works, green while it speaks. Space, Enter, Esc, M, C and L do the rest.</dd></div>
+      </dl>
+      <a class="more" href="https://github.com/linkar03/eo-brain/blob/main/docs/voice-architecture.md">How the voice pipeline works</a>
+    </section>
+
+    <section id="skills" class="wrap">
+      <h2>A short prompt, and guidance on demand</h2>
+      <p class="intro">The system prompt carries one line per skill. The model reads the rest only when a request needs it.</p>
+      <div class="levels" data-tabs>
+      <div class="tabs" role="tablist" aria-label="Skill levels">
+        <button type="button" role="tab" id="level-tab-1" aria-controls="level-1" aria-selected="true" tabindex="0" data-total="184" data-share="2.1">L1 Index</button>
+        <button type="button" role="tab" id="level-tab-2" aria-controls="level-2" aria-selected="false" tabindex="-1" data-total="1,651" data-share="19.2">L2 Instructions</button>
+        <button type="button" role="tab" id="level-tab-3" aria-controls="level-3" aria-selected="false" tabindex="-1" data-total="2,549" data-share="29.7">L3 References</button>
+      </div>
+        <div class="meter">
+          <p><strong id="meter-total" aria-live="polite">184 tokens</strong> loaded</p>
+          <div class="bar" aria-hidden="true"><span id="meter-fill"></span></div>
+          <p class="bar-end">8,578 with everything loaded</p>
+        </div>
+        <div class="panel" role="tabpanel" id="level-1" aria-labelledby="level-tab-1">
+          <h3 class="panel-title">L1 Index</h3>
+          <p class="total">Total 184 tokens (2.1% of the bar)</p>
+          <p>Four lines, always in the prompt: the name of each skill and what it is for. A plain request such as "ndvi firenze" needs nothing more.</p>
+          <pre tabindex="0"><code>- eo-coverage-diagnostics: Why a finished map is partial, blank or patchy - coverage, clouds, no data, scenes and dates …</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="level-2" aria-labelledby="level-tab-2">
+          <h3 class="panel-title">L2 Instructions</h3>
+          <p class="total">Total 1,651 tokens (19.2%) = 184 + 1,467</p>
+          <p>Asked "how much dense green is there?", the model loads eo-postgis-analytics: which query fits, and how to state the figure.</p>
+          <pre tabindex="0"><code>load_skill("eo-postgis-analytics")</code></pre>
+        </div>
+        <div class="panel" role="tabpanel" id="level-3" aria-labelledby="level-tab-3">
+          <h3 class="panel-title">L3 References</h3>
+          <p class="total">Total 2,549 tokens (29.7%) = 1,651 + 898</p>
+          <p>The question also asks which threshold was used, so the skill points to one reference, and only that file is read.</p>
+          <pre tabindex="0"><code>read_skill_reference("eo-postgis-analytics", "references/metric-disambiguation.md")</code></pre>
+        </div>
+      </div>
+      <p class="small">Tokens counted by Gemini's count_tokens on 26 December 2026. By the characters / 4 estimate: 183 for the index, 7,412 for everything.</p>
+      <p>The same folders serve the chat, any MCP client as resources (<code>skill://eo-brain/…</code>) and a Google ADK agent.</p>
+      <a class="more" href="https://github.com/linkar03/eo-brain/blob/main/docs/skills-and-progressive-disclosure.md">Skills and progressive disclosure</a>
+    </section>
+
+    <section id="database" class="wrap">
+      <h2>Two ways to the data, one read-only role</h2>
+      <p class="intro">Questions about stored results go to fixed queries when one fits, and to generated SQL when none does. Both end at the same PostgreSQL role.</p>
+      <div class="paths">
+        <div class="box">
+          <h3>MCP Toolbox <span class="chip">fixed queries</span></h3>
+          <ul>
+            <li>Eight parameterised queries, written and reviewed in the repository</li>
+            <li>Values are bound by the driver, never spliced into the SQL</li>
+            <li>If the Toolbox service is down, the API runs the same statement itself</li>
+          </ul>
+        </div>
+        <div class="box">
+          <h3>SQL Gate <span class="chip">generated SQL</span></h3>
+          <ul>
+            <li>A separate agent writes the SQL; it never sees the conversation</li>
+            <li>The query is parsed with sqlglot and checked against allow-lists: one SELECT, five views, listed functions, a LIMIT</li>
+            <li>A review then looks for queries that would run and answer wrongly</li>
+          </ul>
+        </div>
+        <div class="box role">
+          <h3><code>agent_reader</code></h3>
+          <p>SELECT on the curated views only. Read-only transactions, 3 s statement timeout. The tests prove the role alone, with the gate bypassed.</p>
+        </div>
+      </div>
+      <a class="more" href="https://github.com/linkar03/eo-brain/blob/main/docs/architecture.md">Architecture and isolation model</a>
+    </section>
+
+    <section id="deploy" class="wrap">
+      <h2>Runs on your machine, mapped to Google Cloud</h2>
+      <div data-tabs>
+      <div class="tabs" role="tablist" aria-label="Deployment">
+        <button type="button" role="tab" id="target-tab-1" aria-controls="target-1" aria-selected="true" tabindex="0">Local Docker Compose</button>
+        <button type="button" role="tab" id="target-tab-2" aria-controls="target-2" aria-selected="false" tabindex="-1">Enterprise GCP (Cloud Run + Cloud SQL + ADK)</button>
+      </div>
+        <div class="panel" role="tabpanel" id="target-1" aria-labelledby="target-tab-1">
+          <h3 class="panel-title">Local Docker Compose</h3>
+          <dl class="parts">
+            <div><dt>Database</dt><dd>PostGIS container, on loopback only</dd></div>
+            <div><dt>Catalog</dt><dd>MCP Toolbox container, <code>agent_reader</code> with a password</dd></div>
+            <div><dt>API and /mcp</dt><dd>FastAPI container on 127.0.0.1:8001</dd></div>
+            <div><dt>Agent</dt><dd>the built-in loop, Gemini API key in <code>.env</code></dd></div>
+          </dl>
+          <pre tabindex="0"><code>cp .env.example .env    # set GEMINI_API_KEY and AGENT_DB_PASSWORD
+docker compose up -d --build
+docker compose exec api python scripts/seed_demo.py</code></pre>
+          <p class="small">The demo analyses are synthetic and labelled so on the map.</p>
+        </div>
+        <div class="panel" role="tabpanel" id="target-2" aria-labelledby="target-tab-2">
+          <h3 class="panel-title">Enterprise GCP (Cloud Run + Cloud SQL + ADK)</h3>
+          <dl class="parts">
+            <div><dt>Database</dt><dd>Cloud SQL for PostgreSQL with PostGIS, private IP</dd></div>
+            <div><dt>Catalog</dt><dd>MCP Toolbox on Cloud Run, internal ingress, IAM database login</dd></div>
+            <div><dt>API and /mcp</dt><dd>Cloud Run behind a load balancer with Identity-Aware Proxy</dd></div>
+            <div><dt>Agent</dt><dd>the built-in loop, or a Google ADK agent with the same skills and tools</dd></div>
+          </dl>
+          <p class="caveat">A blueprint, not a deployment. The manifests and the ADK agent are in the repository; they have not been run on a Google Cloud project.</p>
+        </div>
+      </div>
+      <a class="more" href="https://github.com/linkar03/eo-brain/blob/main/docs/mcp-and-enterprise-gcp.md">MCP and the Google Cloud blueprint</a>
+    </section>
+
+    <section id="walkthrough" class="wrap">
+      <h2>Four real requests, step by step</h2>
+      <p class="intro">Recorded on 26 December 2026 with gemini-3.6-flash, on a local stack. Times are those of the tool calls; some replies are shortened.</p>
+      <div class="walk" data-tabs>
+      <div class="tabs tabs-list" role="tablist" aria-label="Scenarios" aria-orientation="vertical">
+        <button type="button" role="tab" id="scenario-tab-1" aria-controls="scenario-1" aria-selected="true" tabindex="0">A figure, with its threshold</button>
+        <button type="button" role="tab" id="scenario-tab-2" aria-controls="scenario-2" aria-selected="false" tabindex="-1">A question no fixed query answers</button>
+        <button type="button" role="tab" id="scenario-tab-3" aria-controls="scenario-3" aria-selected="false" tabindex="-1">A dictated acronym</button>
+        <button type="button" role="tab" id="scenario-tab-4" aria-controls="scenario-4" aria-selected="false" tabindex="-1">A place with two answers</button>
+      </div>
+        <div class="panel" role="tabpanel" id="scenario-1" aria-labelledby="scenario-tab-1">
+          <h3 class="panel-title">A figure, with its threshold</h3>
+          <ol class="steps">
+            <li class="step step-you"><span class="kind">you</span><div><p class="said">How much dense green is there, and which threshold did you use?</p><p class="note">after an NDVI analysis of Fiesole</p></div></li>
+            <li class="step step-skill"><span class="kind">skill</span><div><div class="badges"><span class="badge"><b>L2</b> eo-postgis-analytics</span><span class="badge"><b>L3</b> eo-postgis-analytics · metric-disambiguation.md</span></div></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">MCP Toolbox</span> <code>run_catalog_query</code> <span class="ok">ok</span> <span class="ms">12 ms</span></div><p><code>get_index_area_above_threshold</code>, threshold <code>0.65</code></p></div></li>
+            <li class="step step-reply"><span class="kind">reply</span><div><p class="said">Dense green vegetation (NDVI ≥ 0.65) covers 6,806 hectares (68.06 km²), representing 72.87% of the covered area.</p><p class="note">It says that 0.65 is the app's default.</p></div></li>
+          </ol>
+        </div>
+        <div class="panel" role="tabpanel" id="scenario-2" aria-labelledby="scenario-tab-2">
+          <h3 class="panel-title">A question no fixed query answers</h3>
+          <ol class="steps">
+            <li class="step step-you"><span class="kind">you</span><div><p class="said">Which stored analyses do I have around Fiesole, and what is the mean index value of each?</p></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">SQL Gate</span> <code>query_database</code> <span class="ok">ok</span> <span class="ms">5,675 ms</span></div><pre tabindex="0"><code>SELECT analysis_id, location_name, algorithm,
+       status, created_at, value_mean
+FROM agent.analyses
+WHERE location_name ILIKE '%fiesole%'
+ORDER BY created_at DESC
+LIMIT 100</code></pre></div></li>
+            <li class="step step-skill"><span class="kind">skill</span><div><div class="badges"><span class="badge"><b>L2</b> eo-postgis-analytics</span></div></div></li>
+            <li class="step step-reply"><span class="kind">reply</span><div><p class="said">Two analyses: NDVI with a mean of 0.684, and LISA with no mean.</p><p class="note">The LISA mean is NULL in the row. The reply says "not recorded", not zero.</p></div></li>
+          </ol>
+        </div>
+        <div class="panel" role="tabpanel" id="scenario-3" aria-labelledby="scenario-tab-3">
+          <h3 class="panel-title">A dictated acronym</h3>
+          <ol class="steps">
+            <li class="step step-you"><span class="kind">you</span><div><p class="said" lang="it">NDWI Pisa, ultimi 30 giorni</p><p class="note">Italian, sent as dictated text</p></div></li>
+            <li class="step step-skill"><span class="kind">skill</span><div><div class="badges"><span class="badge"><b>L2</b> eo-voice-briefing</span></div></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">STAC/Geo</span> <code>launch_analysis</code> <span class="failed">failed</span></div><p class="note">Code refuses the launch: the acronym alone is not clear enough when spoken.</p></div></li>
+            <li class="step step-reply"><span class="kind">reply</span><div><p class="said" lang="it">Intendi l'analisi dell'acqua NDWI o l'analisi della vegetazione NDVI per Pisa?</p></div></li>
+            <li class="step step-you"><span class="kind">you</span><div><p class="said" lang="it">Acqua.</p></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">STAC/Geo</span> <code>launch_analysis</code> <span class="ok">ok</span> <span class="ms">311 ms</span></div></div></li>
+            <li class="step step-map"><span class="kind">map</span><div><p>The map flies to Pisa while the reply is still being written.</p></div></li>
+            <li class="step step-reply"><span class="kind">reply</span><div><p class="said" lang="it">Avviata l'analisi dell'indice dell'acqua NDWI su Pisa dal 26 novembre al 26 dicembre 2026: sarà pronta in due-quattro minuti.</p><p class="note">spoken</p></div></li>
+          </ol>
+        </div>
+        <div class="panel" role="tabpanel" id="scenario-4" aria-labelledby="scenario-tab-4">
+          <h3 class="panel-title">A place with two answers</h3>
+          <ol class="steps">
+            <li class="step step-you"><span class="kind">you</span><div><p class="said">Vegetation health in Casentino over the last month</p></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">STAC/Geo</span> <code>launch_analysis</code> <span class="failed">failed</span> <span class="ms">559 ms</span></div><p class="note">Two places have this name and about the same importance. Nothing is launched.</p></div></li>
+            <li class="step step-reply"><span class="kind">reply</span><div><p class="said">The name Casentino matches more than one location: a village in L'Aquila, Abruzzo, or a region in Arezzo, Tuscany.</p></div></li>
+            <li class="step step-you"><span class="kind">you</span><div><p class="said">The valley near Arezzo</p></div></li>
+            <li class="step step-tool"><span class="kind">tool</span><div><div class="trace"><span class="chip">STAC/Geo</span> <code>launch_analysis</code> <span class="ok">ok</span> <span class="ms">5 ms</span></div><p><code>location='Casentino, Arezzo, Tuscany, Italy'</code></p></div></li>
+            <li class="step step-map"><span class="kind">map</span><div><p>The analysis runs on exactly the area that was offered, with no new search.</p></div></li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" class="wrap">
+      <h2>Documentation</h2>
+      <ul class="doc-list">
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/architecture.md">Architecture</a><p>The deterministic boundary, the geocoder, the isolation of the data agent</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/eo-science.md">EO science</a><p>Scene selection, radiometry, resampling at 60 m, zones and class areas, with the measurements</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/skills-and-progressive-disclosure.md">Skills and progressive disclosure</a><p>The three levels, their cost, and the three places that reuse them</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/voice-architecture.md">Voice architecture</a><p>From the held key to the spoken reply</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/mcp-and-enterprise-gcp.md">MCP and Google Cloud</a><p>The /mcp endpoint, the query catalog, ADK, and the cloud blueprint</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/mcp-demo.md">MCP demo</a><p>Claude Code and Codex, connected and recorded</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/evals-and-limitations.md">Evals and limitations</a><p>Method, dated results, what does not work, third-party terms</p></li>
+        <li><a href="https://github.com/linkar03/eo-brain/blob/main/docs/development.md">Development</a><p>Setup, configuration, tests, layout</p></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p class="links">
+        <span>EO Brain</span>
+        <a href="https://github.com/linkar03/eo-brain/blob/main/LICENSE">MIT License</a>
+        <a href="https://github.com/linkar03/eo-brain">GitHub</a>
+        <a href="https://github.com/linkar03/eo-brain/tree/main/docs">Documentation</a>
+      </p>
+      <p class="small">Analysis layers contain modified Copernicus Sentinel data 2026. Map data © OpenStreetMap contributors.</p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      function initTabs(root) {
+        var list = root.querySelector('[role="tablist"]');
+        var tabs = Array.prototype.slice.call(list.children);
+        var vertical = list.getAttribute("aria-orientation") === "vertical";
+
+        function select(tab) {
+          tabs.forEach(function (other) {
+            var on = other === tab;
+            other.setAttribute("aria-selected", String(on));
+            other.tabIndex = on ? 0 : -1;
+            document.getElementById(other.getAttribute("aria-controls")).hidden = !on;
+          });
+          // Only the skill level tabs carry a token total.
+          if (tab.dataset.total) {
+            document.getElementById("meter-total").textContent = tab.dataset.total + " tokens";
+            document.getElementById("meter-fill").style.width = tab.dataset.share + "%";
+          }
+        }
+
+        list.addEventListener("click", function (event) {
+          var tab = event.target.closest('[role="tab"]');
+          if (tab) select(tab);
+        });
+        list.addEventListener("keydown", function (event) {
+          var i = tabs.indexOf(event.target);
+          var steps = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 };
+          if (vertical) {
+            steps.ArrowUp = i - 1;
+            steps.ArrowDown = i + 1;
+          }
+          if (!(event.key in steps)) return;
+          event.preventDefault();
+          var next = tabs[(steps[event.key] + tabs.length) % tabs.length];
+          select(next);
+          next.focus();
+        });
+        select(tabs[0]);
+      }
+
+      document.querySelectorAll("[data-tabs]").forEach(initTabs);
+    })();
+  </script>
+</body>
+</html>
