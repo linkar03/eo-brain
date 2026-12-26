@@ -1212,7 +1212,7 @@ def test_a_session_analysis_brings_the_fixed_queries():
     assert h.provider.calls[1].tool_names == ALL_TOOLS  # the launch of this request, from the next round on
     assert h.provider.calls[2].tool_names == ALL_TOOLS
     assert stored(h, 2) == (
-        "STORED ANALYSES: the analyses of this conversation, newest first:\n"
+        "STORED ANALYSES: the analyses of this conversation, from the first to the most recent:\n"
         f"1. {first.job_id}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15{CURRENT}\n"
         + QUESTIONS_ABOUT_THEM
     )
@@ -1233,13 +1233,13 @@ def remembered(h, session="s1"):
     return [a["job_id"] for a in h.sessions.get_or_create(session).get_context("analyses")]
 
 
-def test_two_launches_are_listed_newest_first_with_type_place_and_period():
+def test_two_launches_are_listed_in_order_with_type_place_and_period():
     h, (pisa, firenze) = two_launches(text("ok"))
     h.agent.run("compare the two", "s1")
     assert stored(h, -1) == (
-        "STORED ANALYSES: the analyses of this conversation, newest first:\n"
-        f"1. {firenze}: NDVI, Firenze, Toscana, Italia, 2025-06-01 to 2025-06-30{CURRENT}\n"
-        f"2. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15\n"
+        "STORED ANALYSES: the analyses of this conversation, from the first to the most recent:\n"
+        f"1. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15\n"
+        f"2. {firenze}: NDVI, Firenze, Toscana, Italia, 2025-06-01 to 2025-06-30{CURRENT}\n"
         + QUESTIONS_ABOUT_THEM
     )
 
@@ -1252,7 +1252,8 @@ def test_a_reload_moves_an_analysis_to_the_end_and_makes_it_current():
     h.agent.run("show the first one", "s1")
     h.agent.run("how much is this?", "s1")
     assert remembered(h) == [firenze, pisa] and before == kept  # a new list, never changed in place
-    assert f"1. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15{CURRENT}" in stored(h, -1)
+    assert f"1. {firenze}: NDVI, Firenze, Toscana, Italia, 2025-06-01 to 2025-06-30\n" in stored(h, -1)
+    assert f"2. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15{CURRENT}" in stored(h, -1)
     assert h.sessions.get_or_create("s1").get_context("last_job_id") == pisa
 
 
@@ -1261,6 +1262,21 @@ def test_only_the_last_five_analyses_are_kept():
                  (call("launch_analysis", location="Pisa", algorithm="ndvi"), text("Launched."))])
     ids = [h.agent.run("ndvi pisa", "s1").job_id for _ in range(7)]
     assert brain.MAX_REMEMBERED == 5 and remembered(h) == ids[-5:]
+
+
+def test_stored_line_numbers_the_analyses_from_the_first_to_the_current_one():
+    analyses = [{"job_id": job_id, "algorithm": algorithm, "location": location,
+                 "start_date": "2025-06-01", "end_date": "2025-06-30"}
+                for job_id, algorithm, location in (("a", "flood", "Pisa"), ("b", "ndvi", "Firenze"),
+                                                    ("c", "lisa", "Siena"))]
+    kept = list(analyses)
+    line = brain.stored_line(analyses, False)
+    assert line.split("\n")[1:4] == [
+        "1. a: FLOOD, Pisa, 2025-06-01 to 2025-06-30",
+        "2. b: NDVI, Firenze, 2025-06-01 to 2025-06-30",
+        f"3. c: LISA, Siena, 2025-06-01 to 2025-06-30{CURRENT}",
+    ]
+    assert line.count(CURRENT) == 1 and analyses == kept
 
 
 def test_a_stored_location_is_cleaned_and_missing_dates_are_left_out():
@@ -1276,7 +1292,7 @@ def test_a_session_job_without_a_list_is_listed_alone():
     h = Harness([text("ok")], data_agent=RowsDataAgent(), catalog=routing_catalog())
     h.sessions.get_or_create("s1").set_context(last_job_id=AN_ID)
     h.agent.run("how much?", "s1")
-    assert f"newest first:\n1. {AN_ID}{CURRENT}\n" in stored(h)
+    assert f"to the most recent:\n1. {AN_ID}{CURRENT}\n" in stored(h)
 
 
 def test_conversations_do_not_share_their_analyses():
@@ -1320,7 +1336,7 @@ def test_without_data_agent_and_catalog_nothing_is_said_about_stored_analyses():
 
 def test_stored_line_prefers_the_conversation_to_an_id_in_the_message():
     assert brain.stored_line([{"job_id": "job-1"}], True).startswith(
-        "STORED ANALYSES: the analyses of this conversation, newest first:\n1. job-1 ")
+        "STORED ANALYSES: the analyses of this conversation, from the first to the most recent:\n1. job-1 ")
 
 
 def test_mcp_still_offers_the_fixed_queries():

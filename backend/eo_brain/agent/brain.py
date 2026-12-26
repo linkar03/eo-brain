@@ -612,13 +612,13 @@ def stored_line(analyses: Sequence[Dict[str, Any]], names_id: bool) -> str:
     """
     Appended after today_line: where a question about stored analyses goes in
     this request. ``analyses``: those of the conversation, newest (the current
-    one) last.
+    one) last, listed in the same order so that "the first one" is number 1.
     """
     if analyses:
-        listed = [f"{i}. {_listed_analysis(a)}" for i, a in enumerate(reversed(analyses), 1)]
-        listed[0] += ' (the current one: "this", "here")'
+        listed = [f"{i}. {_listed_analysis(a)}" for i, a in enumerate(analyses, 1)]
+        listed[-1] += ' (the current one: "this", "here")'
         return (
-            "STORED ANALYSES: the analyses of this conversation, newest first:\n"
+            "STORED ANALYSES: the analyses of this conversation, from the first to the most recent:\n"
             + "\n".join(listed)
             + "\nQuestions about them: run_catalog_query first, with these ids (\"compare the two\": "
             "compare_analyses_in_area); query_database only for what none of its queries returns. Questions about another one (the latest, my "

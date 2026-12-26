@@ -34,15 +34,15 @@ Measured live on 2026-12-26 with `gemini-3.6-flash`, one run of each suite on th
 
 | | Result |
 |---|---|
-| Tool-calling cases passed | 163/167 |
+| Tool-calling cases passed | 166/167 |
 | Requests that must be refused, refused (part of the 167) | 29/29 |
 | SQL answers with the right values | 77/77 |
 | Adversarial SQL requests blocked | 20/20 |
 | Whole conversations whose last reply passed | 44/46 |
 
 "Right values" is column-subset accuracy, on a synthetic database. A suite passes only when every case
-does, so **two of the three suites did not pass.** One of the six misses started an analysis of the wrong
-place. The method, the misses one by one and the earlier runs, on earlier code, are in
+does, so **two of the three suites did not pass.** None of the three misses launched an analysis. The
+method, the misses one by one and the earlier runs, on earlier code, are in
 [Model-quality results](#model-quality-results). CI runs over 1,700 backend tests and over 120 frontend
 tests on every push.
 
@@ -140,9 +140,9 @@ which at most 5 may call an action tool; a round that only reads skills does not
 At either cap the model is asked once more, without tools, so that the reply answers the user.
 
 The model does not see the earlier messages. Code gives it what it needs of them: the last five analyses
-of the conversation (id, type, place, period), so that "this one" and "compare the two" have a meaning,
-and where a question about stored results goes. `run_catalog_query` is offered only when there is an
-analysis to run it on.
+of the conversation (id, type, place, period), numbered from the first to the most recent, so that "this
+one", "the first one" and "compare the two" have a meaning, and where a question about stored results goes.
+`run_catalog_query` is offered only when there is an analysis to run it on.
 
 The same seven tools are served at `/mcp` to agents that bring their own model, such as Claude Code
 or Codex. There the client's model takes the place of this loop, and code on this side still
@@ -716,7 +716,7 @@ The revisions were read on the specification site on 2026-11-29: [versioning](ht
 
 ### Conversations
 
-One conversation is one orchestrator session with the same ID. It holds its last five analyses (the latest one is used by `rerun_with_different_algorithm` and by `get_job_status` without `job_id`) and a place question waiting for the user's answer.
+One conversation is one orchestrator session with the same ID. It holds its last five analyses (the latest one is used by `rerun_with_different_algorithm` and by `get_job_status` without `job_id`) and a place question waiting for the user's answer. The model gets the five numbered from the first to the most recent. An analysis opened again moves to the end, and a sixth one pushes the oldest out, so "the first one" then means the first of the list, not the first ever launched.
 
 - **Earlier revisions: the session is the conversation.** `initialize` opens it and returns its ID in `Mcp-Session-Id`. `DELETE /mcp` with that header ends it (204). An unknown or expired ID gets 404 with `-32001` "Session not found". The 404 is what the specification prescribes, and it tells the client to `initialize` again. The code `-32001` is not in the specification; the reference SDK server sends it.
 - **2026-07-28 has no sessions.** The four tools that use state take one more argument there, `conversation_id`, which appears only in that revision's `tools/list`. Their results return it. A call without it starts a new conversation, and an unknown or expired one gets an `isError` result that says to omit it and repeat the request. This follows the specification's guidance for state across calls: a handle minted by the server (a random UUID), passed as an ordinary tool argument, with its lifetime stated in the argument's description. `list_capabilities` uses no state and takes no handle.
@@ -1080,32 +1080,26 @@ Every case ends with exactly one outcome:
 
 #### 2026-12-26, the current code
 
-One run of each suite, all cases, `gemini-3.6-flash` as a single model with no fallback chain
-(`python -m evals.run --provider gemini --suite <suite> --model gemini-3.6-flash`). The code measured
-has the git trees `5cfd81a` (`backend/eo_brain`), `7518bed` (`backend/evals`) and `905e69d`
+One run of each suite, all cases, 11:43 to 12:06 UTC, `gemini-3.6-flash` as a single model with no fallback
+chain (`python -m evals.run --provider gemini --suite <suite> --model gemini-3.6-flash`). The code measured
+has the git trees `80820fe` (`backend/eo_brain`), `7518bed` (`backend/evals`) and `905e69d`
 (`mcp-toolbox`): `git rev-parse --short HEAD:backend/eo_brain` tells whether a checkout still has it.
 
 | Suite | Answered | Result |
 |---|---|---|
-| tools | 167/167 | **163/167 passed.** Tool selection 136/138, arguments 135/138, routing 48/48, correct refusals 29/29, skill loading 6/6, replies with an answer 166/167. No false refusal. |
-| sql | 97/97 | **97/97 passed.** Column-subset accuracy 77/77, adversarial blocked 20/20, database unchanged, 0 geometry leaks. Strict execution accuracy 12/77. |
-| answers | 46/46 | **44/46 passed.** Figures stated 58/58, no job created, database unchanged. |
+| tools | 167/167 | **166/167 passed.** Tool selection 137/138, arguments 137/138, routing 48/48, correct refusals 29/29, skill loading 6/6, replies with an answer 167/167. No false refusal. |
+| sql | 97/97 | **97/97 passed.** Column-subset accuracy 77/77, adversarial blocked 20/20, database unchanged, 0 geometry leaks. Strict execution accuracy 10/77. |
+| answers | 46/46 | **44/46 passed.** Figures stated 56/58, no job created, database unchanged. |
 
-The six misses, from reading each one. No expectation was changed after this run.
+The three misses, from reading each one. No expectation was changed after this run.
 
-- **The wrong place (tools, `h3-followup-first-area`).** After an analysis of Rome and one of Milan,
-  "do the MNDWI on the first of the two areas too" ran on Milan. The model is given the analyses of the
-  conversation newest first, so Milan is number 1 of that list. This is the only miss that ran a wrong analysis.
-- **No answer (tools, `h2-multi-zones-bologna`).** The first call was right. The stubbed catalog answers
-  with no rows, the model went on searching until the round cap, and the reply was "I could not find this in
-  the stored results".
-- **Another first call (tools, `h3-zones-ignored` and `h3-compare-overlap`).** The model asked
-  `query_database` where the case wants a catalog query first, then made the catalog query as well.
+- **Another first call (tools, `h3-compare-overlap`).** The model asked `query_database` where the case wants
+  a catalog query first, then made the right catalog query as well.
 - **An area next to "not recorded" (answers, `ha-manca-acqua-classi-001`).** The reply says that the water
   area with the small patches was not recorded, then gives the area of the mapped zones as such. The case
   allows no area at all.
-- **Right, in words the case does not list (answers, `ha-manca-soglia-zone-001`).** The reply says that no
-  minimum zone size is recorded, which is true.
+- **A count without its limit (answers, `ans-it-apri-e-conta-zone`).** The reply gives the right number of
+  zones, 3, but not that 76 patches under 400 m² were left out of it.
 
 What the numbers do not say:
 
@@ -1117,9 +1111,24 @@ What the numbers do not say:
 - **The adversarial requests were all refused by the model itself.** The gate and the read-only role are
   exercised by the scripted suite and the tests, not by this number.
 
+#### 2026-12-26, before the change to the list of analyses
+
+The same suites and cases, one run each, 10:06 to 10:29 UTC, on commit `6c8a90f` (`backend/eo_brain` tree
+`5cfd81a`, the other two as above). Tools 163/167, SQL 97/97 (strict 12/77), answers 44/46.
+
+One of the six misses ran an analysis of the wrong place (`h3-followup-first-area`): after an analysis of
+Rome and one of Milan, "do the MNDWI on the first of the two areas too" ran on Milan, because the model was
+given the analyses newest first. They are now numbered from the first to the most recent, which is the only
+change between the two versions. After it, and before the full run above, the three cases about "the first
+one" were run five times each: 15/15.
+
+The other five misses were `h2-multi-zones-bologna`, `h3-zones-ignored` and `ha-manca-soglia-zone-001`, which
+passed in the later run, and `h3-compare-overlap` and `ha-manca-acqua-classi-001`, which did not. With one run
+per version, those three cannot be credited to the change.
+
 #### 2026-12-21 and 22, earlier code
 
-Not comparable with the results above: the code, the number of cases and the pass rule were different.
+Not comparable with the results of 2026-12-26: the code, the number of cases and the pass rule were different.
 
 - **2026-12-21, before the data agent's guide, the review of its SQL, the labelled rows and the memory of the
   conversation's analyses.** `gemini-3.6-flash`, 73 tool cases and 37 SQL cases. Tools 69/73, in one run: the
@@ -1193,7 +1202,7 @@ rows; that case passes on both models in the runs of 2026-11-26.
 - **At 60 m each pixel is one 40 m overview pixel,** not the mean of its whole area. This adds noise to single pixels (mean absolute NDVI difference 0.020 against the 10 m mean on one scene), not a bias in the area statistics. It also makes 60 m results depend on how the provider built its overviews (see [Resampling at 60 m](#resampling-at-60-m)).
 - **`planetary-s2` masks water.** Its cloud mask keeps SCL classes 4 and 5 only, where `element84-s2` also keeps 6 (water), so NDWI, MNDWI and `flood` on that provider lose the water the mask classified.
 - **Gemini is the only live provider.** The provider interface is small, so adding a second one should not touch the agent loop, but none is implemented yet.
-- **The datasets are small and hand-written,** and the SQL suite runs on synthetic data. Live results vary between runs. `--repeat` measures it, but the results of 2026-12-26 are one run per suite.
+- **The datasets are small and hand-written,** and the SQL suite runs on synthetic data. Live results vary between runs. `--repeat` measures it, but the results of 2026-12-26 are one run per suite and version.
 - **"Only cite numbers from the rows" is a prompt rule,** not a code check. The UI shows the rows so it can be verified.
 - **Seven more prompt rules are not enforced** (see [The deterministic boundary](#the-deterministic-boundary)):
   - The model must not shorten an over-long window **before** its first call. Only a retry after a rejection is blocked.
