@@ -23,7 +23,7 @@ import logging
 import numpy as np
 import rasterio
 from rasterio.features import shapes
-from shapely.geometry import shape, mapping
+from shapely.geometry import shape
 from shapely.ops import transform as shapely_transform
 import pyproj
 

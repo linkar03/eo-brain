@@ -3,7 +3,6 @@ import type {
   AnalysisRequest,
   JobResponse,
   JobStatusResponse,
-  Provider,
   Algorithm,
   ChatEvent,
   ChatStreamRequest,
@@ -75,16 +74,6 @@ function createAPIClient(): AxiosInstance {
 const api = createAPIClient();
 
 export const apiClient = {
-  async health(): Promise<{ status: string; running_jobs: number }> {
-    const { data } = await api.get('/health');
-    return data;
-  },
-
-  async getProviders(): Promise<Record<string, Provider>> {
-    const { data } = await api.get('/providers');
-    return data;
-  },
-
   async getAlgorithms(): Promise<Record<string, Algorithm>> {
     const { data } = await api.get('/algorithms');
     return data;
@@ -99,56 +88,6 @@ export const apiClient = {
     const { data } = await api.get(`/jobs/${jobId}`);
     return data;
   },
-
-  async deleteJob(jobId: string): Promise<void> {
-    await api.delete(`/jobs/${jobId}`);
-  },
-
-  async getTileInfo(jobId: string): Promise<{
-    bounds: [number, number, number, number];
-    crs: string;
-    minzoom: number;
-    maxzoom: number;
-  }> {
-    const { data } = await api.get(`/tiles/${jobId}/info`);
-    return data;
-  },
-
-  async getTileBounds(jobId: string): Promise<{
-    bounds: [number, number, number, number];
-    center: [number, number];
-  }> {
-    const { data } = await api.get(`/tiles/${jobId}/bounds`);
-    return data;
-  },
-
-  // Vector endpoints
-  async getVectorGeoJSON(jobId: string, minSeverity = 1): Promise<GeoJSON.FeatureCollection> {
-    const { data } = await api.get(`/vectors/${jobId}.geojson`, {
-      params: { min_severity: minSeverity }
-    });
-    return data;
-  },
-
-  async getVectorStats(jobId: string): Promise<{
-    job_id: string;
-    algorithm: string;
-    total_features: number;
-    total_area_m2: number;
-    by_severity: Record<number, { count: number; total_area_m2: number; avg_area_m2: number }>;
-  }> {
-    const { data } = await api.get(`/vectors/${jobId}/stats`);
-    return data;
-  },
-
-  async getVectorCount(jobId: string): Promise<{ job_id: string; feature_count: number }> {
-    const { data } = await api.get(`/vectors/${jobId}/count`);
-    return data;
-  },
-
-  isRetryableError(error: unknown): boolean {
-    return error instanceof APIError && error.isRetryable;
-  }
 };
 
 // The calls below use fetch: two of them stream or upload, and the rest follow suit.

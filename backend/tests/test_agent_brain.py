@@ -24,7 +24,8 @@ from eo_brain.agent.llm import (
 from eo_brain.agent.providers.scripted import ScriptedProvider, relay_tool_results
 from eo_brain.agent.session import SessionStore
 from eo_brain.agent.skills import default_registry
-from evals.stubs import FIXED_NOW, InMemoryJobRepository, StubGeocoder
+from evals.stubs import FIXED_NOW, InMemoryJobRepository, StubDataAgent, StubGeocoder, routing_catalog
+from tests.test_mcp_server import Harness as McpHarness
 
 GAZETTEER = [
     {"name": "Firenze, Toscana, Italia", "aliases": ["firenze", "florence"], "bbox": [11.15, 43.72, 11.33, 43.83]},
@@ -554,9 +555,9 @@ def test_no_job_no_period_sentence(steps):
 def test_round_cap_text_with_a_job_states_the_period():
     steps = [call("launch_analysis", location="Firenze", algorithm="ndvi")]
     steps += [call("list_capabilities") for _ in range(4)]
-    res = Harness(steps, max_tool_rounds=5).agent.run("x", "s1")
+    res = Harness([*steps, text("Started.")], max_tool_rounds=5).agent.run("x", "s1")
     assert res.job_id is not None
-    assert res.text == "Analysis request is being processed.\n\nPeriod analysed: 2025-12-16 to 2026-01-15."
+    assert res.text == "Started.\n\nPeriod analysed: 2025-12-16 to 2026-01-15."
 
 
 def test_get_job_status_reports_the_calendar_days():
@@ -571,11 +572,31 @@ def test_get_job_status_reports_the_calendar_days():
 # ---------------------------------------------------------------- loop limits
 
 def test_max_tool_rounds_cap():
-    h = Harness([call("list_capabilities") for _ in range(10)], max_tool_rounds=5)
+    steps = [call("list_capabilities") for _ in range(5)]
+    h = Harness([*steps, text("Nothing stored for that.")], max_tool_rounds=5)
     res = h.agent.run("x", "s1")
-    assert len(h.provider.calls) == 5
+    assert len(h.provider.calls) == 6  # five rounds, then one without tools
     assert len(res.tool_calls) == 5
-    assert res.text == "Analysis request is being processed."
+    assert res.text == "Nothing stored for that."
+
+    before, last = h.provider.calls[-2:]
+    assert before.tool_names and last.tool_names == []
+    assert last.system_prompt.startswith(before.system_prompt + "\n\nNO MORE TOOL CALLS in this request.")
+    assert last.messages[:-2] == before.messages and isinstance(last.messages[-1], ToolResults)
+
+
+@pytest.mark.parametrize("last", [None, text(""), text("  "), call("list_capabilities")],
+                         ids=["no-candidate", "empty", "blank", "tool-call"])
+def test_a_silent_last_turn_still_gets_a_reply(last):
+    h = Harness([call("list_capabilities"), last], max_tool_rounds=1)
+    res = h.agent.run("x", "s1")
+    assert res.text == brain._NO_ANSWER_TEXT and len(res.tool_calls) == 1 and len(h.provider.calls) == 2
+
+
+def test_a_silent_last_turn_after_a_launch_returns_the_launch_message():
+    h = Harness([call("launch_analysis", location="Firenze", algorithm="ndvi"), text("")], max_tool_rounds=1)
+    res = h.agent.run("x", "s1")
+    assert res.text == res.tool_calls[0].result["message"] and res.job_id is not None
 
 
 def test_no_candidate():
@@ -1136,3 +1157,174 @@ def test_location_parameter_asks_for_commas_and_exact_candidates():
 def test_prompt_says_to_list_candidates_and_not_choose():
     assert "If it lists candidate places, show every candidate" in SYSTEM_PROMPT
     assert "never choose one yourself" in SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------- stored analyses: routing decided by code
+
+AN_ID = "00000000-0000-4000-a000-000000000001"
+NO_CATALOG_TOOL = [t.name for t in AGENT_TOOL_SPECS if t.name != "run_catalog_query"]
+ALL_TOOLS = [t.name for t in AGENT_TOOL_SPECS]
+
+
+class RowsDataAgent(StubDataAgent):
+    def __init__(self, columns=(), rows=()):
+        super().__init__()
+        self.columns, self.rows = list(columns), [list(r) for r in rows]
+
+    def answer(self, question, *, area_hint=None):
+        result = super().answer(question, area_hint=area_hint)
+        result.columns, result.rows, result.row_count = self.columns, self.rows, len(self.rows)
+        return result
+
+
+def stored(h, call_index=0):
+    """The STORED ANALYSES line of one request's prompt, or None."""
+    last = h.provider.calls[call_index].system_prompt.split("\n\n")[-1]
+    return last if last.startswith("STORED ANALYSES:") else None
+
+
+def test_without_an_analysis_the_fixed_queries_are_not_offered():
+    h = Harness([text("ok")], data_agent=RowsDataAgent(), catalog=routing_catalog())
+    h.agent.run("how many hectares in my last flood analysis?", "s1")
+    assert h.provider.calls[0].tool_names == NO_CATALOG_TOOL
+    assert stored(h) == (
+        "STORED ANALYSES: this conversation has no analysis yet. Questions about stored analyses go to "
+        "query_database, in one call, with the user's whole question in the user's words: it finds the "
+        "analysis (the latest one, by place, by date) and computes the figure."
+    )
+
+
+QUESTIONS_ABOUT_THEM = (
+    "Questions about them: run_catalog_query first, with these ids (\"compare the "
+    "two\": compare_analyses_in_area); query_database only for what none of its queries returns. Questions about another one (the latest, my last, another place, "
+    "several analyses): query_database, in one call, with the user's whole question; it does not see this "
+    "conversation, so write the id, or the place and period, in place of \"this one\"."
+)
+CURRENT = ' (the current one: "this", "here")'
+
+
+def test_a_session_analysis_brings_the_fixed_queries():
+    h = Harness([call("launch_analysis", location="Pisa", algorithm="flood"), text("Launched."), text("ok")],
+                data_agent=RowsDataAgent(), catalog=routing_catalog())
+    first = h.agent.run("flood pisa", "s1")
+    h.agent.run("how many zones?", "s1")
+    assert h.provider.calls[0].tool_names == NO_CATALOG_TOOL
+    assert h.provider.calls[1].tool_names == ALL_TOOLS  # the launch of this request, from the next round on
+    assert h.provider.calls[2].tool_names == ALL_TOOLS
+    assert stored(h, 2) == (
+        "STORED ANALYSES: the analyses of this conversation, newest first:\n"
+        f"1. {first.job_id}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15{CURRENT}\n"
+        + QUESTIONS_ABOUT_THEM
+    )
+
+
+def two_launches(*extra, session="s1"):
+    h = Harness([
+        call("launch_analysis", location="Pisa", algorithm="flood"), text("Launched."),
+        call("launch_analysis", location="Firenze", algorithm="ndvi",
+             start_date="2025-06-01", end_date="2025-06-30"), text("Launched."),
+        *extra,
+    ], data_agent=RowsDataAgent(), catalog=routing_catalog())
+    ids = [h.agent.run("flood pisa", session).job_id, h.agent.run("ndvi firenze giugno", session).job_id]
+    return h, ids
+
+
+def remembered(h, session="s1"):
+    return [a["job_id"] for a in h.sessions.get_or_create(session).get_context("analyses")]
+
+
+def test_two_launches_are_listed_newest_first_with_type_place_and_period():
+    h, (pisa, firenze) = two_launches(text("ok"))
+    h.agent.run("compare the two", "s1")
+    assert stored(h, -1) == (
+        "STORED ANALYSES: the analyses of this conversation, newest first:\n"
+        f"1. {firenze}: NDVI, Firenze, Toscana, Italia, 2025-06-01 to 2025-06-30{CURRENT}\n"
+        f"2. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15\n"
+        + QUESTIONS_ABOUT_THEM
+    )
+
+
+def test_a_reload_moves_an_analysis_to_the_end_and_makes_it_current():
+    h, (pisa, firenze) = two_launches()
+    before = h.sessions.get_or_create("s1").get_context("analyses")
+    kept = list(before)
+    h.add(call("load_existing_analysis", analysis_id=pisa), text("Shown."), text("ok"))
+    h.agent.run("show the first one", "s1")
+    h.agent.run("how much is this?", "s1")
+    assert remembered(h) == [firenze, pisa] and before == kept  # a new list, never changed in place
+    assert f"1. {pisa}: FLOOD, Pisa, Toscana, Italia, 2025-12-16 to 2026-01-15{CURRENT}" in stored(h, -1)
+    assert h.sessions.get_or_create("s1").get_context("last_job_id") == pisa
+
+
+def test_only_the_last_five_analyses_are_kept():
+    h = Harness([step for _ in range(7) for step in
+                 (call("launch_analysis", location="Pisa", algorithm="ndvi"), text("Launched."))])
+    ids = [h.agent.run("ndvi pisa", "s1").job_id for _ in range(7)]
+    assert brain.MAX_REMEMBERED == 5 and remembered(h) == ids[-5:]
+
+
+def test_a_stored_location_is_cleaned_and_missing_dates_are_left_out():
+    session = SessionStore().get_or_create("s")
+    brain._remember_analysis(session, job_id="j", algorithm="lisa", location="  A\n\t place " + "x" * 200,
+                             start_date=None, end_date=None)
+    [entry] = session.get_context("analyses")
+    assert entry["location"] == ("A place " + "x" * 200)[:80]
+    assert f"1. j: LISA, {entry['location']}{CURRENT}\n" in brain.stored_line([entry], False)
+
+
+def test_a_session_job_without_a_list_is_listed_alone():
+    h = Harness([text("ok")], data_agent=RowsDataAgent(), catalog=routing_catalog())
+    h.sessions.get_or_create("s1").set_context(last_job_id=AN_ID)
+    h.agent.run("how much?", "s1")
+    assert f"newest first:\n1. {AN_ID}{CURRENT}\n" in stored(h)
+
+
+def test_conversations_do_not_share_their_analyses():
+    h, _ = two_launches(text("ok"))
+    h.agent.run("how many?", "s2")
+    assert "has no analysis yet" in stored(h, -1)
+    assert not h.sessions.get_or_create("s2").get_context("analyses")
+
+
+def test_an_id_in_the_message_brings_the_fixed_queries():
+    h = Harness([text("ok")], data_agent=RowsDataAgent(), catalog=routing_catalog())
+    h.agent.run(f"details of {AN_ID}", "s1")
+    assert h.provider.calls[0].tool_names == ALL_TOOLS
+    assert stored(h).startswith("STORED ANALYSES: The message names an analysis id. Questions about it: ")
+
+
+@pytest.mark.parametrize("columns, rows, expected", [
+    (["analysis_id", "n"], [[AN_ID, 1]], ALL_TOOLS),
+    (["analysis_id"], [], NO_CATALOG_TOOL),
+    (["analysis_id"], [[None]], NO_CATALOG_TOOL),
+    (["n"], [[4]], NO_CATALOG_TOOL),
+])
+def test_an_id_found_by_query_database_brings_them_in_the_next_round(columns, rows, expected):
+    h = Harness([call("query_database", question="q"), text("ok")],
+                data_agent=RowsDataAgent(columns, rows), catalog=routing_catalog())
+    h.agent.run("which one is it?", "s1")
+    assert [c.tool_names for c in h.provider.calls] == [NO_CATALOG_TOOL, expected]
+
+
+def test_without_a_data_agent_the_fixed_queries_are_always_offered():
+    h = Harness([text("ok")], catalog=routing_catalog())
+    h.agent.run("how many?", "s1")
+    assert h.provider.calls[0].tool_names == ALL_TOOLS and stored(h) is None
+
+
+def test_without_data_agent_and_catalog_nothing_is_said_about_stored_analyses():
+    h = Harness([text("ok")])
+    h.agent.run(f"details of {AN_ID}", "s1")
+    assert stored(h) is None
+
+
+def test_stored_line_prefers_the_conversation_to_an_id_in_the_message():
+    assert brain.stored_line([{"job_id": "job-1"}], True).startswith(
+        "STORED ANALYSES: the analyses of this conversation, newest first:\n1. job-1 ")
+
+
+def test_mcp_still_offers_the_fixed_queries():
+    h = McpHarness(data_agent=StubDataAgent())
+    sid, _ = h.initialize()
+    listed = h.legacy(sid, "tools/list").json()["result"]["tools"]
+    assert "run_catalog_query" in [t["name"] for t in listed]

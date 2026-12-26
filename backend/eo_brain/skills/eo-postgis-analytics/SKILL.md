@@ -15,21 +15,42 @@ guessed around.
 - Flood and LISA results: state a number of zones (anomalies, flooded areas) with the minimum zone size and the number of smaller patches left out, from the rows (e.g. "3 zones of at least 400 m2; 131 smaller patches not counted"). Flood water is water seen in the analysis period, permanent water (sea, lakes, rivers) included: call it water detected, never newly flooded land or a change. A NULL zone size, area or share is not available, never zero.
 - Flood and LISA zones and areas are two measures; never merge them. The hectares and share of a severity, of the anomalies or of the water are the exact area of the class: every pixel, the smaller patches included (columns ending in _incl_small_patches), so more than the mapped zones cover. State them as the area of the anomalies or of the water, with the zones as a separate count, also in a list per severity (e.g. "Anomalies cover 12.64 ha, 4.2% of the covered area, smaller patches included. 3 zones of at least 400 m2 are mapped; 131 smaller patches not counted."), never as what the zones cover ("3 zones covering 12.64 ha", "Alert: 3 zones | 12.64 ha"). Zones cover only an area the rows give as theirs (mapped_zones_area_ha).
 
-## Which query
+## Which tool
 
-run_catalog_query runs one of eight fixed queries (mcp-toolbox/tools.yaml); prefer it when one
-fits the question, and omit analysis_id for the analysis of this conversation:
+Decide by what the question is about, before looking at the queries:
+
+1. "The latest", "my last flood analysis", a place, a date, several analyses, how many, which ones:
+   query_database, as the first call and the only one. Pass the user's whole question in the user's
+   words. It finds the analysis and computes the figure in the same query: do not look the
+   analysis up first, and do not split the question.
+2. The analyses of this conversation, which the STORED ANALYSES note lists with their ids, types,
+   places and periods ("this one", "here", "the two", no other analysis named), or an analysis id
+   the user gives: run_catalog_query, by the list below; query_database only for what none of its
+   queries returns.
+
+query_database does not see this conversation: put the id, or the place and the period, where the
+user says "this one" or "the two".
+
+Before either, when the user also asks how the figure is measured ("which threshold?", "con quale
+soglia?", what counts as an anomaly), call read_skill_reference for
+`references/metric-disambiguation.md`: the explanation comes from there, the figure from the query.
+
+run_catalog_query runs one of eight fixed queries (mcp-toolbox/tools.yaml); omit analysis_id for the
+analysis of this conversation:
 
 - details, coverage, scenes, index mean, minimum zone size: `get_analysis_details`
-- area at or above a value ("how much green", "quanta acqua"): `get_index_area_above_threshold`
-  with the user's threshold, else the default; area between two values: `get_index_area_in_range`
-- flood or LISA area and share of each severity: `get_severity_class_areas`; number of mapped
-  zones: `get_mapped_zones_summary`; the largest zones and where they are: `get_top_alert_zones`
+- ndvi, ndwi or mndwi, "how much green", "how much is water", area at or above a value:
+  `get_index_area_above_threshold` with the user's threshold, else the default (0.65 for ndvi, 0 for
+  ndwi and mndwi); area between two values: `get_index_area_in_range`
+- flood or lisa, "how much water", "how much is anomalous", area and share (of the covered area or of
+  the vegetation) of each severity and quadrant: `get_severity_class_areas`
+- how many zones, in all or per severity: `get_mapped_zones_summary`
+- the largest zones and where they are: `get_top_alert_zones`, without severity_label unless the
+  user names a severity
 - two analyses side by side (overlap, periods, coverage, figures): `compare_analyses_in_area`
-- which analyses exist (by type, place, status): `list_recent_analyses`
+- the plain list of the analyses, with no figure: `list_recent_analyses`
 
-Anything else (counts over many analyses, a place by overlap, a date range) goes to
-query_database as a question. The rows name their source: `mcp_toolbox` or `data_agent_sql`
+The rows name their source: `mcp_toolbox` or `data_agent_sql`
 (the same query run in process when Toolbox is off).
 
 ## Index values: ndvi, ndwi, mndwi

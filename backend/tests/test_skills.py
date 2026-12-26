@@ -330,25 +330,26 @@ def test_skill_rounds_do_not_use_up_the_action_rounds():
     steps = [call("load_skill", name="eo-coverage-diagnostics"),
              call("read_skill_reference", skill_name="eo-coverage-diagnostics", reference="scenes-and-radiometry.md")]
     steps += [call("list_capabilities") for _ in range(5)]
-    agent, provider = make_agent(steps)
+    agent, provider = make_agent([*steps, text("ecco")])
     res = agent.run("perché?", "s1")
-    assert len(provider.calls) == 7
-    assert res.text == brain._MAX_ROUNDS_TEXT
+    assert len(provider.calls) == 8 and provider.calls[-1].tool_names == []
+    assert res.text == "ecco"
     assert len(res.tool_trace) == 5
 
 
 def test_the_action_cap_still_stops_at_five_rounds():
-    agent, provider = make_agent([call("list_capabilities") for _ in range(7)])
+    agent, provider = make_agent([*(call("list_capabilities") for _ in range(5)), text("done")])
     res = agent.run("loop", "s1")
-    assert len(provider.calls) == brain._MAX_ACTION_ROUNDS == 5
-    assert res.text == brain._MAX_ROUNDS_TEXT
+    assert len(provider.calls) - 1 == brain._MAX_ACTION_ROUNDS == 5  # then the turn without tools
+    assert res.text == "done"
 
 
 def test_skill_reads_alone_stop_at_the_total_cap():
-    agent, provider = make_agent([call("load_skill", name="eo-voice-briefing") for _ in range(9)])
+    steps = [call("load_skill", name="eo-voice-briefing") for _ in range(7)]
+    agent, provider = make_agent([*steps, text("done")])
     res = agent.run("loop", "s1")
-    assert len(provider.calls) == brain._MAX_TOOL_ROUNDS == 7
-    assert res.text == brain._MAX_ROUNDS_TEXT and res.job_id is None
+    assert len(provider.calls) - 1 == brain._MAX_TOOL_ROUNDS == 7
+    assert res.text == "done" and res.job_id is None
 
 
 # ---------------------------------------------------------------- voice mode
@@ -362,7 +363,8 @@ def test_voice_mode_preloads_the_voice_skill_and_prepares_spoken_text():
     assert prompt.startswith(SYSTEM_PROMPT.rstrip("\n"))
     assert "RESPONSE MODE: voice" in prompt
     assert default_registry().load("eo-voice-briefing").body in prompt
-    assert prompt.endswith("dates given without a year.")  # TODAY stays last
+    today = prompt.index("\n\nTODAY: ")  # the voice block stays ahead of the request's own lines
+    assert prompt.index("RESPONSE MODE: voice") < today < prompt.find("STORED ANALYSES:", today)
     assert len(provider.calls) == 1  # no extra round to load it
     assert res.skills_loaded == ["eo-voice-briefing"]
     assert res.text == reply

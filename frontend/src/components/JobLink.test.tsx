@@ -2,16 +2,14 @@
 // A link to a job (?job=<id>, the view_url of the MCP endpoint) opens it on the
 // map once it completes, like a chat result; a bad link says why it shows nothing.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { advance, cleanup, click, render as mount } from '../test/fakes';
 import { JobLink, jobFromSearch } from './JobLink';
 import { API_BASE } from '../api/config';
 
 const JOB = '0b8a1f52-3c4d-4e5f-8a9b-1c2d3e4f5a6b';
 const BBOX = [11.15, 43.72, 11.33, 43.83];
 
-let container: HTMLDivElement;
-let root: Root | undefined;
+let container: HTMLElement;
 let fetchMock: ReturnType<typeof vi.fn>;
 
 function reply(status: number, body: unknown = {}) {
@@ -23,19 +21,12 @@ function job(status: string, extra: Record<string, unknown> = {}) {
 }
 
 async function render(search: string, onJobCompleted = vi.fn(), onFlyTo = vi.fn()) {
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  const created = createRoot(container);
-  root = created;
-  await act(async () => {
-    created.render(<JobLink search={search} onJobCompleted={onJobCompleted} onFlyTo={onFlyTo} />);
-  });
+  container = mount(<JobLink search={search} onJobCompleted={onJobCompleted} onFlyTo={onFlyTo} />).container;
+  await advance();
   return { onJobCompleted, onFlyTo };
 }
 
-async function wait(ms: number) {
-  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-}
+const wait = (ms: number) => advance(ms);
 
 const banner = () => container.querySelector<HTMLElement>('[data-job-link]');
 
@@ -46,12 +37,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  if (root) {
-    const rendered = root;
-    act(() => rendered.unmount());
-    container.remove();
-    root = undefined;
-  }
+  cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -139,7 +125,7 @@ describe('JobLink', () => {
   it('can be dismissed', async () => {
     fetchMock.mockReturnValue(job('failed', { message: 'x' }));
     await render(`?job=${JOB}`);
-    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')!.click(); });
+    click(container.querySelector('button[aria-label="Dismiss"]'));
     expect(banner()).toBeNull();
   });
 });

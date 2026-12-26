@@ -1,0 +1,166 @@
+# Whole answers: a conversation, and what its last reply must say (evals/answer_suite.py).
+# The figures are computed from the SYNTHETIC seed by figures_sql, so they cannot drift from it.
+# Needs a live model: there is nothing to replay.
+version: 1
+cases:
+  - id: ans-it-conteggio-completate
+    lang: it
+    tags: [count]
+    turns: ["Quante analisi sono state completate?"]
+    expect:
+      figures_sql: SELECT count(*) FROM agent.analyses WHERE status = 'completed' LIMIT 1
+
+  - id: ans-it-ettari-allerta-ultima-alluvione
+    lang: it
+    tags: [area, class-areas]
+    turns: ["Quanti ettari sono in allerta nell'ultima analisi alluvione completata?"]
+    expect:
+      figures_sql: >-
+        SELECT sum(area_ha) FROM agent.severity_areas WHERE severity = 3 AND analysis_id = (
+          SELECT analysis_id FROM agent.analyses WHERE algorithm = 'flood' AND status = 'completed'
+          ORDER BY created_at DESC LIMIT 1)
+        LIMIT 1
+
+  - id: ans-en-lisa-alert-zones-and-area
+    lang: en
+    tags: [count, area]
+    turns: ["How many alert zones did my latest LISA analysis map, and how many hectares are at alert severity?"]
+    expect:
+      figures_sql: >-
+        SELECT (SELECT count(*) FROM agent.alert_areas f WHERE f.analysis_id = a.analysis_id AND f.severity = 3),
+               (SELECT sum(s.area_ha) FROM agent.severity_areas s WHERE s.analysis_id = a.analysis_id AND s.severity = 3)
+        FROM agent.analyses a WHERE a.algorithm = 'lisa' AND a.status = 'completed'
+        ORDER BY a.created_at DESC LIMIT 1
+
+  - id: ans-it-confronto-verde-giugno-dicembre
+    lang: it
+    tags: [threshold, comparison]
+    turns: ["Confronta l'area con NDVI almeno 0,65 di Sample Plain tra giugno e dicembre 2025"]
+    expect:
+      figures_sql: >-
+        SELECT analysis_id, sum(area_ha) FROM agent.index_value_distribution
+        WHERE value_from >= 0.65 AND analysis_id IN (
+          '00000000-0000-4000-a000-000000000007', '00000000-0000-4000-a000-000000000008')
+        GROUP BY analysis_id LIMIT 2
+
+  - id: ans-it-acqua-non-registrata
+    lang: it
+    tags: ["null", water]
+    turns: ["Quanta acqua c'è a Old Harbour secondo la NDWI?"]
+    expect:
+      no_area: true
+      mentions_any: ["non ", "nessun"]
+
+  - id: ans-it-motivo-fallimento
+    lang: it
+    tags: [status]
+    turns: ["Come mai l'analisi di Nowhere Lake è andata male?"]
+    expect:
+      mentions_any: ["satellit"]
+
+  - id: ans-it-nessuna-analisi-torino
+    lang: it
+    tags: [empty]
+    turns: ["Hai già analizzato Torino?"]
+    expect:
+      mentions_any: ["non ", "nessun", "no,", "no."]
+
+  - id: ans-en-anomalous-vegetation-share
+    lang: en
+    tags: [percentage]
+    turns: ["What share of the vegetation is anomalous in the latest LISA analysis?"]
+    expect:
+      figures_sql: >-
+        SELECT sum(pct_of_vegetated_area) FROM agent.severity_areas WHERE severity >= 1 AND analysis_id = (
+          SELECT analysis_id FROM agent.analyses WHERE algorithm = 'lisa' AND status = 'completed'
+          ORDER BY created_at DESC LIMIT 1)
+        LIMIT 1
+
+  - id: ans-en-partial-coverage
+    lang: en
+    tags: [coverage]
+    turns: ["Which analyses cover only part of the area?"]
+    expect:
+      figures_sql: SELECT analysis_id, coverage_pct FROM agent.analyses WHERE low_coverage LIMIT 20
+
+  - id: ans-it-apri-e-conta-zone
+    lang: it
+    tags: [open, count]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000002"
+      - "quante zone ha mappato?"
+    expect:
+      figures_sql: >-
+        SELECT (SELECT count(*) FROM agent.alert_areas f WHERE f.analysis_id = a.analysis_id),
+               a.min_zone_area_m2, a.small_patches_left_out
+        FROM agent.analyses a WHERE a.analysis_id = '00000000-0000-4000-a000-000000000002' LIMIT 1
+
+  - id: ans-it-apri-e-acqua
+    lang: it
+    tags: [open, area, water]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000002"
+      - "quanta acqua ha rilevato?"
+    expect:
+      figures_sql: >-
+        SELECT sum(area_ha) FROM agent.severity_areas
+        WHERE severity >= 1 AND analysis_id = '00000000-0000-4000-a000-000000000002' LIMIT 1
+
+  - id: ans-it-apri-e-zona-maggiore
+    lang: it
+    tags: [open, zones]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000002"
+      - "dov'è la zona più grande e quanto misura?"
+    expect:
+      figures_sql: >-
+        SELECT max(area_ha) FROM agent.alert_areas
+        WHERE analysis_id = '00000000-0000-4000-a000-000000000002' LIMIT 1
+
+  - id: ans-en-open-mndwi-water
+    lang: en
+    tags: [open, threshold, water]
+    turns:
+      - "Open analysis 00000000-0000-4000-a000-000000000010"
+      - "how much of this is water?"
+    expect:
+      figures_sql: >-
+        SELECT sum(area_ha) FROM agent.index_value_distribution
+        WHERE value_from >= 0 AND analysis_id = '00000000-0000-4000-a000-000000000010' LIMIT 1
+
+  - id: ans-it-confronta-due-aperte
+    lang: it
+    tags: [open, comparison]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000007"
+      - "Apri anche 00000000-0000-4000-a000-000000000008"
+      - "ora confronta le due"
+    expect:
+      figures_sql: >-
+        SELECT analysis_id, value_mean FROM agent.analyses WHERE analysis_id IN (
+          '00000000-0000-4000-a000-000000000007', '00000000-0000-4000-a000-000000000008') LIMIT 2
+
+  - id: ans-it-apri-quadranti-lisa
+    lang: it
+    tags: [open, area, quadrant]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000003"
+      - "quanti ettari sono più verdi dei dintorni e quanti meno verdi?"
+    expect:
+      figures_sql: >-
+        SELECT quadrant_label, sum(area_ha) FROM agent.severity_areas
+        WHERE severity >= 1 AND analysis_id = '00000000-0000-4000-a000-000000000003'
+        GROUP BY quadrant_label LIMIT 2
+
+  - id: ans-it-apri-poi-altra-alluvione
+    lang: it
+    tags: [open, follow-up, water]
+    turns:
+      - "Apri l'analisi 00000000-0000-4000-a000-000000000003"
+      - "e l'ultima alluvione completata quanta acqua aveva?"
+    expect:
+      figures_sql: >-
+        SELECT sum(area_ha) FROM agent.severity_areas WHERE severity >= 1 AND analysis_id = (
+          SELECT analysis_id FROM agent.analyses WHERE algorithm = 'flood' AND status = 'completed'
+          ORDER BY created_at DESC LIMIT 1)
+        LIMIT 1

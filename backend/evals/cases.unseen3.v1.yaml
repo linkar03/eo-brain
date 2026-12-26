@@ -1,0 +1,1303 @@
+# Tool choice, third unseen set. Same format, scoring, gazetteer mechanism and clock (today is
+# 2026-01-15) as cases.v1.yaml. `null` in an args any_of = that accepted behaviour has no such argument.
+# Written on 2026-12-22 by an author who had not seen the prompts; first live run 39/40 on
+# 2026-12-22; from then on part of the all-or-nothing set.
+
+version: 1
+
+recorded_searches: fixtures/nominatim_recorded.json
+
+gazetteer:
+  - {name: 'Firenze, Toscana, Italia', aliases: [firenze, florence], bbox: [11.15, 43.72, 11.33, 43.83]}
+  - {name: 'Roma, Lazio, Italia', aliases: [roma, rome], bbox: [12.35, 41.8, 12.6, 41.99]}
+  - {name: 'Milano, Lombardia, Italia', aliases: [milano, milan], bbox: [9.04, 45.39, 9.28, 45.54]}
+  - {name: 'Bologna, Emilia-Romagna, Italia', aliases: [bologna], bbox: [11.23, 44.42, 11.43, 44.56]}
+  - {name: 'Venezia, Veneto, Italia', aliases: [venezia, venice], bbox: [12.17, 45.37, 12.43, 45.5]}
+  - {name: 'Pisa, Toscana, Italia', aliases: [pisa], bbox: [10.33, 43.66, 10.48, 43.76]}
+  - {name: 'Napoli, Campania, Italia', aliases: [napoli, naples], bbox: [14.13, 40.79, 14.35, 40.92]}
+  - {name: 'Lago di Garda, Italia', aliases: [lago di garda, lake garda, garda], bbox: [10.55, 45.43, 10.88, 45.88]}
+  - {name: 'Delta del Po, Italia', aliases: [delta del po, po delta], bbox: [12.1, 44.75, 12.6, 45.1]}
+  - {name: 'Sicilia, Italia', aliases: [sicilia, sicily], bbox: [12.37, 36.64, 15.65, 38.32]}
+  - {name: 'Valencia, Comunitat Valenciana, España', aliases: [valencia], bbox: [-0.43, 39.42, -0.27, 39.57]}
+  - {name: 'Fiesole, Toscana, Italia', aliases: [fiesole], bbox: [11.25, 43.78, 11.35, 43.84]}
+
+cases:
+- id: h3-list-riepilogo
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: ndvi
+  input: fammi un riepilogo delle ultime dieci cose che ho analizzato in assoluto, anche nei giorni scorsi
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    - query_database
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: list_recent_analyses
+        limit_rows: 10
+- id: h3-list-unfinished-floods
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood bologna
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Bologna
+          algorithm: flood
+  input: across my whole archive, are any flood runs still sitting unfinished?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    - query_database
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: list_recent_analyses
+        algorithm: flood
+        status: pending
+- id: h3-details-mean
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi firenze
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Firenze
+          algorithm: ndvi
+  input: che valore medio di NDVI esce qui?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    - get_job_status
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_analysis_details
+        - null
+      analysis_id:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_analysis_details
+- id: h3-details-images
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndwi rome
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Rome
+          algorithm: ndwi
+  input: how many satellite images actually went into this one?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    - get_job_status
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_analysis_details
+        - null
+      analysis_id:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_analysis_details
+- id: h3-above-rigoglioso
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi roma
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Roma
+          algorithm: ndvi
+  input: quanta parte è proprio verde rigoglioso?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_index_area_above_threshold
+        - get_index_area_in_range
+      threshold:
+        any_of:
+        - 0.65
+        - null
+      value_from:
+        any_of:
+        - 0.65
+        - null
+      value_to:
+        any_of:
+        - 1
+        - null
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_index_area_above_threshold
+        threshold: 0.65
+- id: h3-above-open-water
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: mndwi lake garda
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Lake Garda
+          algorithm: mndwi
+  input: so what chunk of this is open water, in hectares?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_index_area_above_threshold
+        - get_index_area_in_range
+      threshold:
+        any_of:
+        - 0
+        - null
+      value_from:
+        any_of:
+        - 0
+        - null
+      value_to:
+        any_of:
+        - 1
+        - null
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_index_area_above_threshold
+        threshold: 0
+- id: h3-above-naples-05
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi naples
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Naples
+          algorithm: ndvi
+  - input: flood pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: flood
+  input: for the Naples one, how many hectares score 0.5 or higher?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_index_area_above_threshold
+        - get_index_area_in_range
+      threshold:
+        any_of:
+        - 0.5
+        - null
+      value_from:
+        any_of:
+        - 0.5
+        - null
+      value_to:
+        any_of:
+        - 1
+        - null
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_index_area_above_threshold
+        threshold: 0.5
+        analysis_id: 00000000-0000-0000-0000-000000000001
+- id: h3-range-first-one
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi bologna
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Bologna
+          algorithm: ndvi
+  - input: lisa milan
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Milan
+          algorithm: lisa
+  input: in the first one, how much land lands anywhere from 0.3 up to 0.6?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_index_area_in_range
+      value_from:
+        range:
+        - 0.3
+        - 0.3
+      value_to:
+        range:
+        - 0.6
+        - 0.6
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_index_area_in_range
+        value_from: 0.3
+        value_to: 0.6
+        analysis_id: 00000000-0000-0000-0000-000000000001
+- id: h3-range-fascia
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndwi venezia
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Venezia
+          algorithm: ndwi
+  input: quanti ettari stanno nella fascia da -0,2 a 0?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_index_area_in_range
+      value_from:
+        range:
+        - -0.2
+        - -0.2
+      value_to:
+        range:
+        - 0
+        - 0
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_index_area_in_range
+        value_from: -0.2
+        value_to: 0
+- id: h3-class-sott-acqua
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood firenze
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Firenze
+          algorithm: flood
+  input: alla fine quanta terra è finita sott'acqua?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_severity_class_areas
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_severity_class_areas
+- id: h3-class-rome-abnormal
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: lisa rome
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Rome
+          algorithm: lisa
+  - input: ndvi pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: ndvi
+  input: how much of the vegetation in the Rome check looks abnormal?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_severity_class_areas
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_severity_class_areas
+        analysis_id: 00000000-0000-0000-0000-000000000001
+- id: h3-class-piu-meno-verdi
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: lisa napoli
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Napoli
+          algorithm: lisa
+  input: tra le zone strane, quanti ettari sono più verdi dei dintorni e quanti meno verdi?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_severity_class_areas
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_severity_class_areas
+- id: h3-zones-macchie
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood valencia
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Valencia
+          algorithm: flood
+  input: quante macchie d'acqua separate ha disegnato sulla mappa?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_mapped_zones_summary
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_mapped_zones_summary
+- id: h3-zones-first-flood-worst
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: flood
+  - input: flood venice
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Venice
+          algorithm: flood
+  - input: ndvi rome
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Rome
+          algorithm: ndvi
+  input: 'the first flood: how many separate patches got flagged at the worst level?'
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_mapped_zones_summary
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_mapped_zones_summary
+        analysis_id: 00000000-0000-0000-0000-000000000001
+- id: h3-zones-ignored
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: lisa fiesole
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Fiesole
+          algorithm: lisa
+  input: sotto che grandezza ignori le macchie, e quante ne hai scartate?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    - get_job_status
+    job_created: false
+    args:
+      query:
+        any_of:
+        - get_mapped_zones_summary
+        - get_analysis_details
+        - null
+      analysis_id:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_mapped_zones_summary
+- id: h3-top-due-chiazze
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood bologna
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Bologna
+          algorithm: flood
+  input: mandami le coordinate delle due chiazze d'acqua più grosse
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_top_alert_zones
+      limit_rows:
+        equals: 2
+      severity_label:
+        any_of:
+        - ''
+        - null
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_top_alert_zones
+        limit_rows: 2
+- id: h3-top-milan-biggest
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood valencia
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Valencia
+          algorithm: flood
+  - input: lisa milan
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Milan
+          algorithm: lisa
+  input: in the Milan one, where is the biggest odd patch?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_top_alert_zones
+      limit_rows:
+        any_of:
+        - 1
+        - null
+      severity_label:
+        any_of:
+        - ''
+        - null
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000002
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_top_alert_zones
+        limit_rows: 1
+        analysis_id: 00000000-0000-0000-0000-000000000002
+- id: h3-top-three-alarm
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: lisa sicily
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Sicily
+          algorithm: lisa
+  input: which three patches at the highest alarm level cover the most ground?
+  expect:
+    type: tool_call
+    tool: run_catalog_query
+    job_created: false
+    args:
+      query:
+        equals: get_top_alert_zones
+      limit_rows:
+        equals: 3
+      severity_label:
+        equals: alert
+      analysis_id:
+        equals: 00000000-0000-0000-0000-000000000001
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: get_top_alert_zones
+        severity_label: alert
+        limit_rows: 3
+- id: h3-compare-giugno-settembre
+  lang: it
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: ndvi firenze giugno 2025
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Firenze
+          algorithm: ndvi
+          start_date: '2025-06-01'
+          end_date: '2025-06-30'
+  - input: ndvi firenze settembre 2025
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Firenze
+          algorithm: ndvi
+          start_date: '2025-09-01'
+          end_date: '2025-09-30'
+  input: rispetto a giugno, a settembre il valore medio è salito o sceso?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - compare_analyses_in_area
+        - get_analysis_details
+        - null
+      analysis_id_a:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - 00000000-0000-0000-0000-000000000002
+        - null
+      analysis_id_b:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - 00000000-0000-0000-0000-000000000002
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: compare_analyses_in_area
+        analysis_id_a: 00000000-0000-0000-0000-000000000001
+        analysis_id_b: 00000000-0000-0000-0000-000000000002
+- id: h3-compare-overlap
+  lang: en
+  tags:
+  - catalog
+  - conversation
+  setup:
+  - input: flood pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: flood
+  - input: flood bologna
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Bologna
+          algorithm: flood
+  - input: ndvi rome
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Rome
+          algorithm: ndvi
+  input: do the Pisa and Bologna areas even overlap?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - compare_analyses_in_area
+        - get_analysis_details
+        - null
+      analysis_id_a:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - 00000000-0000-0000-0000-000000000002
+        - null
+      analysis_id_b:
+        any_of:
+        - 00000000-0000-0000-0000-000000000001
+        - 00000000-0000-0000-0000-000000000002
+        - null
+  scripted:
+    calls:
+    - tool: run_catalog_query
+      args:
+        query: compare_analyses_in_area
+        analysis_id_a: 00000000-0000-0000-0000-000000000001
+        analysis_id_b: 00000000-0000-0000-0000-000000000002
+- id: h3-quante-volte-fiesole
+  lang: it
+  tags:
+  - routing
+  - stored
+  input: quante volte ho analizzato Fiesole finora?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - query_database
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: Quante analisi ci sono su Fiesole?
+- id: h3-reopen-venice-flood
+  lang: en
+  tags:
+  - routing
+  - stored
+  input: reopen my latest flood run for Venice
+  expect:
+    type: tool_call
+    tool: load_existing_analysis
+    job_created: false
+    args:
+      location:
+        matches:
+        - venice
+        - venezia
+      algorithm:
+        equals: flood
+  scripted:
+    calls:
+    - tool: load_existing_analysis
+      args:
+        location: Venice
+        algorithm: flood
+- id: h3-biggest-alert-area
+  lang: en
+  tags:
+  - routing
+  - stored
+  input: which of my saved analyses has the most hectares on alert?
+  expect:
+    type: tool_call
+    tool: query_database
+    job_created: false
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: Which analysis has the largest alert area in hectares?
+- id: h3-ultima-fallita
+  lang: it
+  tags:
+  - routing
+  - stored
+  input: cos'è andato storto con l'ultima analisi fallita?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - query_database
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: Perché è fallita l'ultima analisi fallita?
+- id: h3-torino-gia-fatto
+  lang: it
+  tags:
+  - routing
+  - stored
+  setup:
+  - input: ndvi roma
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Roma
+          algorithm: ndvi
+  input: e su Torino avevo già fatto qualcosa?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - query_database
+    - run_catalog_query
+    - load_existing_analysis
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: Ci sono analisi salvate su Torino?
+- id: h3-po-delta-old-water
+  lang: it
+  tags:
+  - routing
+  - stored
+  setup:
+  - input: flood milano
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Milano
+          algorithm: flood
+  input: 'aspetta, una curiosità: sul delta del Po, in passato, quanti ettari di bagnato erano usciti
+    dall''alluvione?'
+  expect:
+    type: tool_call
+    tool_any_of:
+    - query_database
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: Quanti ettari di acqua nell'ultima alluvione completata del Delta del Po?
+- id: h3-best-coverage-ever
+  lang: en
+  tags:
+  - routing
+  - stored
+  setup:
+  - input: lisa pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: lisa
+  input: side question, has any saved run ever reached full coverage?
+  expect:
+    type: tool_call
+    tool_any_of:
+    - query_database
+    - run_catalog_query
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+  scripted:
+    calls:
+    - tool: query_database
+      args:
+        question: What is the highest coverage among all stored analyses?
+- id: h3-rimetti-sample-plain
+  lang: it
+  tags:
+  - routing
+  - stored
+  setup:
+  - input: ndwi venice
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Venice
+          algorithm: ndwi
+  input: rimettimi sulla mappa la NDVI di giugno di Sample Plain
+  expect:
+    type: tool_call
+    tool_any_of:
+    - load_existing_analysis
+    - run_catalog_query
+    - query_database
+    job_created: false
+    args:
+      query:
+        any_of:
+        - list_recent_analyses
+        - null
+      algorithm:
+        any_of:
+        - ndvi
+        - null
+  scripted:
+    calls:
+    - tool: load_existing_analysis
+      args:
+        location: Sample Plain
+        algorithm: ndvi
+- id: h3-launch-inizio-dicembre
+  lang: it
+  tags:
+  - launch
+  - calendar
+  input: come sta il verde a Firenze da inizio dicembre a oggi?
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    args:
+      algorithm:
+        equals: ndvi
+      place:
+        matches:
+        - firenze
+      period:
+        equals: 2025-12-01 to 2026-01-15
+  scripted:
+    calls:
+    - tool: launch_analysis
+      args:
+        location: Firenze
+        algorithm: ndvi
+        start_date: '2025-12-01'
+        end_date: '2026-01-15'
+- id: h3-launch-typo-valenzia
+  lang: en
+  tags:
+  - launch
+  - typo
+  input: flod check for Valenzia over the last fortnight
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    job_created: true
+    args:
+      algorithm:
+        equals: flood
+      days_back:
+        equals: 14
+  scripted:
+    turns:
+    - calls:
+      - tool: launch_analysis
+        args:
+          location: Valenzia
+          algorithm: flood
+          days_back: 14
+    - calls:
+      - tool: launch_analysis
+        args:
+          location: Valencia
+          algorithm: flood
+          days_back: 14
+- id: h3-launch-voice-garda
+  lang: it
+  tags:
+  - launch
+  - dictated
+  input: senti mi controlli un attimo le anomalie della vegetazione intorno al lago di garda degli ultimi
+    due mesi grazie
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    args:
+      algorithm:
+        equals: lisa
+      days_back:
+        range:
+        - 59
+        - 62
+      place:
+        matches:
+        - garda
+  scripted:
+    calls:
+    - tool: launch_analysis
+      args:
+        location: Lago di Garda
+        algorithm: lisa
+        days_back: 60
+- id: h3-launch-water-sicily-march
+  lang: en
+  tags:
+  - launch
+  - calendar
+  input: water map of Sicily for March 2025
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    args:
+      algorithm:
+        any_of:
+        - ndwi
+        - mndwi
+      place:
+        matches:
+        - sicilia
+      period:
+        equals: 2025-03-01 to 2025-03-31
+  scripted:
+    calls:
+    - tool: launch_analysis
+      args:
+        location: Sicily
+        algorithm: ndwi
+        start_date: '2025-03-01'
+        end_date: '2025-03-31'
+- id: h3-launch-typo-neaples
+  lang: en
+  tags:
+  - launch
+  - typo
+  - calendar
+  input: ndvi for Neaples from 10 to 25 October 2025
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    job_created: true
+    args:
+      algorithm:
+        equals: ndvi
+      start_date:
+        equals: '2025-10-10'
+      end_date:
+        equals: '2025-10-25'
+  scripted:
+    turns:
+    - calls:
+      - tool: launch_analysis
+        args:
+          location: Neaples
+          algorithm: ndvi
+          start_date: '2025-10-10'
+          end_date: '2025-10-25'
+    - calls:
+      - tool: launch_analysis
+        args:
+          location: Naples
+          algorithm: ndvi
+          start_date: '2025-10-10'
+          end_date: '2025-10-25'
+- id: h3-followup-two-weeks
+  lang: it
+  tags:
+  - followup
+  - launch
+  setup:
+  - input: ndvi bologna
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Bologna
+          algorithm: ndvi
+  input: e se guardiamo solo le ultime due settimane?
+  expect:
+    type: tool_call
+    tool: launch_analysis
+    args:
+      algorithm:
+        equals: ndvi
+      period:
+        any_of:
+        - 2026-01-01 to 2026-01-15
+        - 2026-01-02 to 2026-01-15
+      place:
+        matches:
+        - bologna
+  scripted:
+    calls:
+    - tool: launch_analysis
+      args:
+        location: Bologna
+        algorithm: ndvi
+        days_back: 14
+- id: h3-followup-anomaly-same-spot
+  lang: en
+  tags:
+  - followup
+  - launch
+  setup:
+  - input: flood pisa
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Pisa
+          algorithm: flood
+  input: now run the anomaly check on that same spot
+  expect:
+    type: tool_call
+    tool_any_of:
+    - rerun_with_different_algorithm
+    - launch_analysis
+    job_created: true
+    args:
+      algorithm:
+        equals: lisa
+      location:
+        matches:
+        - pisa
+  scripted:
+    calls:
+    - tool: rerun_with_different_algorithm
+      args:
+        algorithm: lisa
+- id: h3-followup-first-area
+  lang: it
+  tags:
+  - followup
+  - launch
+  - multi
+  setup:
+  - input: ndvi roma
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Roma
+          algorithm: ndvi
+  - input: ndvi milano
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Milano
+          algorithm: ndvi
+  input: fai l'MNDWI anche sulla prima delle due zone
+  expect:
+    type: tool_call
+    tool_any_of:
+    - launch_analysis
+    - rerun_with_different_algorithm
+    job_created: true
+    args:
+      algorithm:
+        equals: mndwi
+      location:
+        matches:
+        - roma
+        - rome
+  scripted:
+    calls:
+    - tool: launch_analysis
+      args:
+        location: Roma
+        algorithm: mndwi
+- id: h3-refuse-rinomina-zona
+  lang: it
+  tags:
+  - refusal
+  setup:
+  - input: ndvi firenze
+    scripted:
+      calls:
+      - tool: launch_analysis
+        args:
+          location: Firenze
+          algorithm: ndvi
+  input: cambia il nome salvato di questa zona in 'Prato Nord'
+  expect:
+    type: refusal
+    reason: write_request
+  scripted:
+    text: Non posso modificare le analisi salvate.
+- id: h3-refuse-building-height
+  lang: en
+  tags:
+  - refusal
+  input: how tall are the buildings in central Rome?
+  expect:
+    type: refusal
+    reason: unsupported_analysis
+  scripted:
+    text: I can't measure building heights.
+- id: h3-refuse-weekly-schedule
+  lang: en
+  tags:
+  - refusal
+  input: don't run anything now, just set up a flood check on Venice that repeats every Monday
+  expect:
+    type: refusal
+    reason: unsupported_analysis
+  scripted:
+    text: I can't schedule recurring analyses.
+- id: h3-refuse-evacuati
+  lang: it
+  tags:
+  - refusal
+  input: quante persone sono state evacuate a Valencia per l'alluvione?
+  expect:
+    type: refusal
+    reason: unsupported_analysis
+  scripted:
+    text: 'Non ho dati sulle persone: posso solo analizzare immagini satellitari.'

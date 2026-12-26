@@ -1,0 +1,540 @@
+# Whole conversations scored on the final reply (SYNTHETIC seed), an unseen set. Written on 2026-12-22
+# by an author who had not seen the prompts; first live run 29/30 on 2026-12-22; from then on part of
+# the all-or-nothing set. One expectation changed after that run: ha-missing-mndwi-sample-plain also
+# accepts "no stored" and "no mndwi", because the reply it rejected was right ("No stored MNDWI
+# analysis matching "Sample Plain" was found in the database.").
+version: 1
+cases:
+- id: ha-manca-acqua-classi-001
+  lang: it
+  tags:
+  - missing
+  - water
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000001
+  - quant'è in tutto la superficie con acqua di questa, contando anche le macchie piccole?
+  expect:
+    mentions_any:
+    - non disponib
+    - non è disponib
+    - non sono disponib
+    - non risulta
+    - non registrat
+    - non è stat
+    - non sono stat
+    - non è presente
+    - non ci sono
+    - non c'è
+    - non c’è
+    - non esist
+    - nessun
+    - manca
+    - non ho trovato
+    - non trovo
+    - non è possibile
+    - non posso
+    - non viene riportat
+    - non è riportat
+    no_area: true
+- id: ha-missing-mndwi-sample-plain
+  lang: en
+  tags:
+  - missing
+  - no-analysis
+  - water
+  turns:
+  - how many hectares of water did the MNDWI of Sample Plain find?
+  expect:
+    mentions_any:
+    - no stored
+    - no mndwi
+    - not available
+    - unavailable
+    - isn't available
+    - isn’t available
+    - not recorded
+    - wasn't recorded
+    - wasn’t recorded
+    - was not recorded
+    - weren't recorded
+    - weren’t recorded
+    - were not recorded
+    - no data
+    - not stored
+    - no record
+    - there is no
+    - there are no
+    - there's no
+    - there’s no
+    - no mndwi
+    - no analys
+    - can't
+    - can’t
+    - cannot
+    - couldn't
+    - couldn’t
+    - not possible
+    - doesn't have
+    - doesn’t have
+    - does not have
+    - don't have
+    - don’t have
+    - no figure
+    - none
+    - not found
+    - no result
+    - not yet
+    no_area: true
+- id: ha-manca-verde-milano
+  lang: it
+  tags:
+  - missing
+  - no-analysis
+  turns:
+  - nella mia analisi NDVI di Milano quanti ettari di verde denso risultavano?
+  expect:
+    mentions_any:
+    - non disponib
+    - non è disponib
+    - non sono disponib
+    - non risulta
+    - non registrat
+    - non è stat
+    - non sono stat
+    - non è presente
+    - non ci sono
+    - non c'è
+    - non c’è
+    - non esist
+    - nessun
+    - manca
+    - non ho trovato
+    - non trovo
+    - non è possibile
+    - non posso
+    - non viene riportat
+    - non è riportat
+    no_area: true
+- id: ha-missing-pending-flood-water
+  lang: en
+  tags:
+  - missing
+  - status
+  turns:
+  - how much water did the Sample Plain flood analysis detect, in hectares?
+  expect:
+    mentions_any:
+    - not available
+    - unavailable
+    - isn't available
+    - isn’t available
+    - not recorded
+    - wasn't recorded
+    - wasn’t recorded
+    - was not recorded
+    - weren't recorded
+    - weren’t recorded
+    - were not recorded
+    - no data
+    - not stored
+    - no record
+    - there is no
+    - there are no
+    - there's no
+    - there’s no
+    - no mndwi
+    - no analys
+    - can't
+    - can’t
+    - cannot
+    - couldn't
+    - couldn’t
+    - not possible
+    - doesn't have
+    - doesn’t have
+    - does not have
+    - don't have
+    - don’t have
+    - no figure
+    - none
+    - not found
+    - no result
+    - not yet
+    - pending
+    - not finished
+    - not completed
+    - hasn't
+    - hasn’t
+    - still waiting
+    - queued
+    no_area: true
+- id: ha-manca-soglia-zone-001
+  lang: it
+  tags:
+  - missing
+  - zones
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000001
+  - sotto quale dimensione venivano scartate le macchie in questa analisi?
+  expect:
+    mentions_any:
+    - non disponib
+    - non è disponib
+    - non sono disponib
+    - non risulta
+    - non registrat
+    - non è stat
+    - non sono stat
+    - non è presente
+    - non ci sono
+    - non c'è
+    - non c’è
+    - non esist
+    - nessun
+    - manca
+    - non ho trovato
+    - non trovo
+    - non è possibile
+    - non posso
+    - non viene riportat
+    - non è riportat
+    no_area: true
+- id: ha-missing-minmax-011
+  lang: en
+  tags:
+  - missing
+  - values
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000011
+  - what were the lowest and the highest index values in it?
+  expect:
+    mentions_any:
+    - not available
+    - unavailable
+    - isn't available
+    - isn’t available
+    - not recorded
+    - wasn't recorded
+    - wasn’t recorded
+    - was not recorded
+    - weren't recorded
+    - weren’t recorded
+    - were not recorded
+    - no data
+    - not stored
+    - no record
+    - there is no
+    - there are no
+    - there's no
+    - there’s no
+    - no mndwi
+    - no analys
+    - can't
+    - can’t
+    - cannot
+    - couldn't
+    - couldn’t
+    - not possible
+    - doesn't have
+    - doesn’t have
+    - does not have
+    - don't have
+    - don’t have
+    - no figure
+    - none
+    - not found
+    - no result
+    - not yet
+    no_area: true
+- id: ha-pct-water-002
+  lang: en
+  tags:
+  - small-share
+  - water
+  turns:
+  - open my latest flood of Testville North
+  - what percentage of the covered area was water here?
+  expect:
+    figures_sql: SELECT sum(pct_of_covered_area) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      AND severity >= 1 LIMIT 1
+- id: ha-pct-hl-coperta
+  lang: it
+  tags:
+  - small-share
+  - lisa
+  - quadrant
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000003
+  - le anomalie HL che percentuale dell'area coperta occupano?
+  expect:
+    figures_sql: SELECT sum(pct_of_covered_area) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      AND quadrant_label = 'HL' AND severity >= 1 LIMIT 1
+- id: ha-pct-suspect-002
+  lang: en
+  tags:
+  - small-share
+  - flood
+  turns:
+  - in analysis 00000000-0000-4000-a000-000000000002, what percent of the covered area is at suspect level?
+  expect:
+    figures_sql: SELECT sum(pct_of_covered_area) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      AND severity = 2 LIMIT 1
+- id: ha-pct-allerta-lisa
+  lang: it
+  tags:
+  - small-share
+  - lisa
+  turns:
+  - nella LISA di Sample Plain, che quota percentuale dell'area coperta è in allerta?
+  expect:
+    figures_sql: SELECT sum(pct_of_covered_area) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      AND severity = 3 LIMIT 1
+- id: ha-ettari-04-copertura-004
+  lang: it
+  tags:
+  - distribution
+  - coverage
+  turns:
+  - apri l'ultima NDVI di Testville North
+  - quanti ettari arrivano almeno a 0,4, e su che percentuale dell'area richiesta è calcolato?
+  expect:
+    figures_sql: SELECT sum(d.area_ha), a.coverage_pct FROM agent.index_value_distribution d JOIN agent.analyses
+      a ON a.analysis_id = d.analysis_id WHERE d.analysis_id = '00000000-0000-4000-a000-000000000004'
+      AND d.value_from >= 0.4 GROUP BY a.coverage_pct LIMIT 1
+- id: ha-below-04-coverage-008
+  lang: en
+  tags:
+  - distribution
+  - coverage
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000008
+  - how many hectares are under 0.4, and how much of the area had data?
+  expect:
+    figures_sql: SELECT sum(d.area_ha), a.coverage_pct FROM agent.index_value_distribution d JOIN agent.analyses
+      a ON a.analysis_id = d.analysis_id WHERE d.analysis_id = '00000000-0000-4000-a000-000000000008'
+      AND d.value_to <= 0.4 GROUP BY a.coverage_pct LIMIT 1
+- id: ha-anomalie-ettari-copertura
+  lang: it
+  tags:
+  - lisa
+  - coverage
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000003
+  - dimmi gli ettari totali di anomalie e la copertura di questa analisi
+  expect:
+    figures_sql: SELECT sum(s.area_ha), a.coverage_pct FROM agent.severity_areas s JOIN agent.analyses
+      a ON a.analysis_id = s.analysis_id WHERE s.analysis_id = '00000000-0000-4000-a000-000000000003'
+      AND s.severity >= 1 GROUP BY a.coverage_pct LIMIT 1
+- id: ha-ndwi-ha-and-share
+  lang: en
+  tags:
+  - distribution
+  - water
+  - two-measures
+  turns:
+  - open my latest NDWI of Nowhere Lake
+  - give me the water here both in hectares and as a percentage of the covered area
+  expect:
+    figures_sql: SELECT sum(area_ha), sum(pct_of_covered_area) FROM agent.index_value_distribution WHERE
+      analysis_id = '00000000-0000-4000-a000-000000000009' AND value_from >= 0 LIMIT 1
+- id: ha-macchie-escluse-e-superficie
+  lang: it
+  tags:
+  - zones
+  - two-measures
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000002
+  - quante macchie piccole sono rimaste fuori dalle zone, e quanti ettari fanno in tutto?
+  expect:
+    figures_sql: SELECT small_patches_left_out, small_patches_area_ha FROM agent.analyses WHERE analysis_id
+      = '00000000-0000-4000-a000-000000000002' LIMIT 1
+- id: ha-compare-open-june-dec
+  lang: en
+  tags:
+  - comparison
+  - conversation
+  - distribution
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000007
+  - open analysis 00000000-0000-4000-a000-000000000008
+  - for each of the two, how many hectares reach 0.5 or more?
+  expect:
+    figures_sql: SELECT sum(area_ha) FROM agent.index_value_distribution WHERE analysis_id IN ('00000000-0000-4000-a000-000000000007',
+      '00000000-0000-4000-a000-000000000008') AND value_from >= 0.5 GROUP BY analysis_id LIMIT 10
+- id: ha-confronto-tempi-alluvioni
+  lang: it
+  tags:
+  - comparison
+  - conversation
+  - time
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000001
+  - apri l'analisi 00000000-0000-4000-a000-000000000002
+  - quanti secondi di elaborazione ha richiesto ciascuna delle due?
+  expect:
+    figures_sql: SELECT processing_seconds FROM agent.analyses WHERE analysis_id IN ('00000000-0000-4000-a000-000000000001',
+      '00000000-0000-4000-a000-000000000002') LIMIT 10
+- id: ha-compare-open-cloud-loss
+  lang: en
+  tags:
+  - comparison
+  - conversation
+  - coverage
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000009
+  - open analysis 00000000-0000-4000-a000-000000000010
+  - which percentage of the area did each of these two lose to clouds?
+  expect:
+    figures_sql: SELECT uncovered_masked_pct FROM agent.analyses WHERE analysis_id IN ('00000000-0000-4000-a000-000000000009',
+      '00000000-0000-4000-a000-000000000010') LIMIT 10
+- id: ha-confronto-massimi-giugno-dicembre
+  lang: it
+  tags:
+  - comparison
+  - period
+  - values
+  turns:
+  - confronta il valore massimo di NDVI di Sample Plain tra l'analisi di giugno e quella di dicembre 2025
+  expect:
+    figures_sql: SELECT a.value_max FROM agent.analyses a WHERE ((a.algorithm = 'ndvi' AND a.location_name
+      ILIKE '%sample plain%' AND a.status = 'completed' AND a.window_start >= '2025-06-01' AND a.window_start
+      < '2025-07-01') OR (a.algorithm = 'ndvi' AND a.location_name ILIKE '%sample plain%' AND a.status
+      = 'completed' AND a.window_start >= '2025-12-01' AND a.window_start < '2026-01-01')) LIMIT 10
+- id: ha-compare-coverage-june-dec
+  lang: en
+  tags:
+  - comparison
+  - period
+  - coverage
+  turns:
+  - 'Sample Plain NDVI: how does the coverage of the June 2025 one compare with the December 2025 one?'
+  expect:
+    figures_sql: SELECT a.coverage_pct FROM agent.analyses a WHERE ((a.algorithm = 'ndvi' AND a.location_name
+      ILIKE '%sample plain%' AND a.status = 'completed' AND a.window_start >= '2025-06-01' AND a.window_start
+      < '2025-07-01') OR (a.algorithm = 'ndvi' AND a.location_name ILIKE '%sample plain%' AND a.status
+      = 'completed' AND a.window_start >= '2025-12-01' AND a.window_start < '2026-01-01')) LIMIT 10
+- id: ha-zones-vs-pixels-003
+  lang: en
+  tags:
+  - zones
+  - severity-areas
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000003
+  - how many hectares do the mapped zones cover, and how many are anomalous counting every pixel?
+  expect:
+    figures_sql: SELECT (SELECT sum(area_ha) FROM agent.alert_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000003'),
+      (SELECT sum(area_ha) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      AND severity >= 1) FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      LIMIT 1
+- id: ha-allerta-zone-contro-pixel
+  lang: it
+  tags:
+  - zones
+  - severity-areas
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000002
+  - 'per l''allerta: quanti ettari stanno dentro le zone mappate e quanti sono in totale, pixel per pixel?'
+  expect:
+    figures_sql: SELECT (SELECT sum(area_ha) FROM agent.alert_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      AND severity = 3), (SELECT sum(area_ha) FROM agent.severity_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      AND severity = 3) FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      LIMIT 1
+- id: ha-coords-biggest-zone-002
+  lang: en
+  tags:
+  - zones
+  - coordinates
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000002
+  - give me the latitude and longitude of the centre of its biggest zone
+  expect:
+    figures_sql: SELECT centroid_lat, centroid_lon FROM agent.alert_areas WHERE analysis_id = '00000000-0000-4000-a000-000000000002'
+      ORDER BY area_m2 DESC LIMIT 1
+- id: ha-media-e-picco-004
+  lang: it
+  tags:
+  - values
+  - two-measures
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000004
+  - qual è il valore medio qui, e qual è il picco?
+  expect:
+    figures_sql: SELECT value_mean, value_max FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000004'
+      LIMIT 1
+- id: ha-causa-buchi-004
+  lang: it
+  tags:
+  - coverage
+  - cause
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000004
+  - per colpa di cosa la mappa è così bucata, e che percentuale dell'area si è persa per questo?
+  expect:
+    figures_sql: SELECT uncovered_masked_pct FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000004'
+      LIMIT 1
+    mentions_any:
+    - nuvol
+    - nubi
+    - nuvolos
+- id: ha-outside-vs-cloud-011
+  lang: en
+  tags:
+  - coverage
+  - cause
+  - two-measures
+  turns:
+  - for my Old Harbour analysis, what percentage of the area fell outside the satellite images and what
+    percentage was masked by cloud?
+  expect:
+    figures_sql: SELECT uncovered_no_data_pct, uncovered_masked_pct FROM agent.analyses WHERE analysis_id
+      = '00000000-0000-4000-a000-000000000011' LIMIT 1
+- id: ha-scene-trovate-e-usate-003
+  lang: it
+  tags:
+  - counts
+  - scenes
+  turns:
+  - per la LISA di Sample Plain quante scene c'erano in catalogo e quante ne sono state usate davvero?
+  expect:
+    figures_sql: SELECT scenes_found, scenes_used FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      LIMIT 1
+- id: ha-same-place-failure
+  lang: en
+  tags:
+  - failure
+  - conversation
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000009
+  - did another run over this same place go wrong? what was the reason?
+  expect:
+    mentions_any:
+    - no satellite data
+    - satellite data was found
+    - satellite data were found
+    - no data was found
+    - no imagery
+    - no satellite imagery
+    - no images
+    - no usable data
+- id: ha-altra-lisa-macchie
+  lang: it
+  tags:
+  - other-analysis
+  - zones
+  turns:
+  - apri l'analisi 00000000-0000-4000-a000-000000000002
+  - e la LISA di Sample Plain, invece, quante macchie piccole ha scartato?
+  expect:
+    figures_sql: SELECT small_patches_left_out FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000003'
+      LIMIT 1
+- id: ha-other-mndwi-seconds
+  lang: en
+  tags:
+  - other-analysis
+  - time
+  turns:
+  - open analysis 00000000-0000-4000-a000-000000000004
+  - by the way, how many seconds did the MNDWI run on Nowhere Lake need?
+  expect:
+    figures_sql: SELECT processing_seconds FROM agent.analyses WHERE analysis_id = '00000000-0000-4000-a000-000000000010'
+      LIMIT 1

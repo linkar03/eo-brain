@@ -8,7 +8,6 @@ Provides endpoints for:
 """
 
 from uuid import UUID
-from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, Response
 

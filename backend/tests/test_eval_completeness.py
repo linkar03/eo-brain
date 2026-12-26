@@ -15,7 +15,7 @@ from eo_brain.agent.data_agent import DataAgent
 from eo_brain.agent.llm import ModelTurn, ProviderError, RateLimitError, ToolCall
 from eo_brain.agent.providers.scripted import ScriptedProvider
 from evals import run as runner
-from evals import sql_suite
+from evals import answer_suite, sql_suite
 from evals.provider_guard import ProviderGuard, one_line, run_cases
 from evals.scoring import not_run_case, score_case, summarize
 from evals.sql_suite import score_sql_case, summarize_sql
@@ -70,11 +70,13 @@ def write_dataset(tmp_path, cases):
 
 
 @pytest.fixture
-def live(monkeypatch):
+def live(monkeypatch, tmp_path):
     """Make ``--provider gemini`` use a fake provider; no key, no network, no real sleeping."""
     sleeps = []
     monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-not-a-key")
     monkeypatch.setattr(runner.time, "sleep", sleeps.append)
+    # a forgotten report path must not land in the checkout
+    monkeypatch.setattr(runner, "DEFAULT_REPORT_DIR", tmp_path / "default-reports")
 
     def install(provider, models=("m1",)):
         monkeypatch.setattr(runner, "make_live_provider", lambda args: (provider, list(models)))
@@ -178,11 +180,80 @@ def test_fallback_chain_keeps_going_while_one_model_has_quota(tmp_path, live):
     assert report["stopped_early"] is None and report["daily_quota_exhausted"] == ["a"]
 
 
-def test_complete_live_run_exits_0_even_with_failed_cases(tmp_path, live):
+def test_a_complete_live_run_with_a_failed_case_exits_1(tmp_path, live):
     live(FakeLive(text_turn))
     code, report = run_live(tmp_path, [refusal_case(1), TOOL_CASE])
     assert [c["outcome"] for c in report["cases"]] == ["pass", "fail"]
-    assert code == runner.EXIT_OK and report["complete"] is True and report["warning"] is None
+    assert code == runner.EXIT_REGRESSION and report["complete"] is True and report["warning"] is None
+
+
+def test_incomplete_wins_over_failed(tmp_path, live):
+    def plan(model, n):
+        if n == 2:
+            raise ProviderError("400 bad request", status=400)
+        return text_turn()
+
+    live(FakeLive(plan))
+    code, report = run_live(tmp_path, [TOOL_CASE, refusal_case(1)])
+    assert [c["outcome"] for c in report["cases"]] == ["fail", "error"]
+    assert code == runner.EXIT_INCOMPLETE
+
+
+def test_repeat_passes_only_when_every_run_passes(tmp_path, live, capsys):
+    live(FakeLive(text_turn))
+    code, _ = run_live(tmp_path, [refusal_case(1), refusal_case(2)], "--repeat", "3")
+    assert code == runner.EXIT_OK
+    assert [p.name for p in sorted(tmp_path.glob("report*.json"))] == [
+        "report-run2.json", "report-run3.json", "report.json"]
+    out = capsys.readouterr().out
+    assert "tools suite over 3 of 3 runs - run 1: 2/2, run 2: 2/2, run 3: 2/2" in out
+    assert "every case passed in every run made" in out
+
+
+def test_one_failure_in_one_run_fails_the_repeat(tmp_path, live, capsys):
+    launch = ModelTurn(tool_calls=[ToolCall("launch_analysis", {"location": "Firenze", "algorithm": "ndvi"})])
+
+    def plan(model, n):
+        # Run 1: the refusal case is answered in text; run 2: it starts a job.
+        return launch if n == 2 else text_turn()
+
+    live(FakeLive(plan))
+    code, report = run_live(tmp_path, [refusal_case(1)], "--repeat", "2")
+    assert [c["outcome"] for c in report["cases"]] == ["pass"]
+    assert code == runner.EXIT_REGRESSION
+    assert "  refuse-1  1/2" in capsys.readouterr().out
+
+
+def test_repeat_stops_when_the_daily_quota_is_gone(tmp_path, live, capsys):
+    def plan(model, n):
+        if n == 3:
+            raise RateLimitError(DAILY, daily_quota=True)
+        return text_turn()
+
+    fake = FakeLive(plan)
+    live(fake)
+    code, _ = run_live(tmp_path, [refusal_case(1), refusal_case(2)], "--repeat", "5")
+    assert code == runner.EXIT_INCOMPLETE and len(fake.calls) == 3
+    assert not (tmp_path / "report-run3.json").exists()
+    assert "tools suite over 2 of 5 runs" in capsys.readouterr().out
+
+
+def test_quota_gone_on_the_last_case_of_a_run_skips_the_rest_and_is_incomplete(tmp_path, live):
+    def plan(model, n):
+        if n == 2:
+            raise RateLimitError(DAILY, daily_quota=True)
+        return text_turn()
+
+    live(FakeLive(plan))
+    code, report = run_live(tmp_path, [refusal_case(1), refusal_case(2)], "--repeat", "3")
+    assert [c["outcome"] for c in report["cases"]] == ["pass", "error"]
+    assert code == runner.EXIT_INCOMPLETE and not (tmp_path / "report-run2.json").exists()
+
+
+def test_repeat_must_be_positive(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        runner.main(["--provider", "scripted", "--repeat", "0"])
+    assert exit_.value.code == runner.EXIT_USAGE
 
 
 def _loop(provider, cases, retries, sleeps):
@@ -351,12 +422,19 @@ def test_sql_suite_is_skipped_without_a_database_once_the_quota_is_gone(tmp_path
     monkeypatch.setattr(evals.db, "create_scratch_db", no_db)
     live(FakeLive(raise_(RateLimitError(DAILY, daily_quota=True))))
     sql_report = tmp_path / "sql.json"
+    answer_report = tmp_path / "answers.json"
     code = runner.main([
         "--provider", "gemini", "--suite", "all", "--cases", str(write_dataset(tmp_path, [refusal_case(1)])),
         "--report", str(tmp_path / "tools.json"), "--sql-report", str(sql_report),
-        "--admin-url", "postgresql://unused@127.0.0.1:1/none",
+        "--answer-report", str(answer_report), "--admin-url", "postgresql://unused@127.0.0.1:1/none",
     ])
     data = json.loads(sql_report.read_text(encoding="utf-8"))
     assert code == runner.EXIT_INCOMPLETE
-    n_cases = len(sql_suite.load_sql_dataset(sql_suite.__file__.replace("sql_suite.py", "sql_cases.v1.yaml"))["cases"])
+    paths = runner.default_datasets(runner.DEFAULT_SQL_CASES, runner.UNSEEN_SQL_CASES)
+    n_cases = sum(len(sql_suite.load_sql_dataset(path)["cases"]) for path in paths)
     assert data["complete"] is False and data["counts"]["not_run"] == data["counts"]["cases"] == n_cases
+    answers = json.loads(answer_report.read_text(encoding="utf-8"))
+    paths = runner.default_datasets(runner.DEFAULT_ANSWER_CASES, runner.UNSEEN_ANSWER_CASES)
+    n_cases = sum(len(answer_suite.load_answer_dataset(path)["cases"]) for path in paths)
+    assert answers["complete"] is False and answers["counts"]["not_run"] == answers["counts"]["cases"] == n_cases
+    assert not (tmp_path / "default-reports").exists()   # every report path was given

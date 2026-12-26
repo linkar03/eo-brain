@@ -6,6 +6,7 @@ orchestrator. Scripted model, fake executor: no network, no database.
 
 import datetime as dt
 import decimal
+import json
 import re
 import uuid
 from pathlib import Path
@@ -14,11 +15,11 @@ import pytest
 
 import eo_brain
 from eo_brain.agent.brain import Agent
-from eo_brain.agent.data_agent import MAX_SQL_ATTEMPTS, DataAgent
+from eo_brain.agent.data_agent import DATA_TOOL_SPECS, MAX_SQL_ATTEMPTS, MAX_TURNS, DataAgent
 from eo_brain.agent.llm import ModelTurn, ProviderError, ToolCall, ToolResults, UserMessage
 from eo_brain.agent.providers.scripted import ScriptedProvider, relay_tool_results
 from eo_brain.agent.session import SessionStore
-from eo_brain.agent.skills import default_registry
+from eo_brain.agent.skills import data_skill_registry, default_registry
 from eo_brain.agent.sql_exec import ColumnDoc, QueryError, QueryResult, SchemaDoc, ViewDoc, shape_result
 from evals.stubs import FIXED_NOW, InMemoryJobRepository, StubGeocoder
 
@@ -37,7 +38,8 @@ DOC = SchemaDoc(
     ],
 )
 
-GOOD_SQL = "SELECT severity_label, total_area_ha FROM agent.analysis_severity_summary LIMIT 5"
+# A query the review has nothing to say about (see tests/test_sql_review.py for the rest).
+GOOD_SQL = "SELECT severity_label, largest_area_ha FROM agent.analysis_severity_summary LIMIT 5"
 ROWS = QueryResult(columns=["severity_label", "total_area_ha"], rows=[["alert", 12.0]], row_count=1, truncated=False)
 
 
@@ -311,7 +313,8 @@ def test_payload_shapes():
     res = agent.answer("q")
     assert res.to_tool_response() == {
         "status": "ok", "sql": GOOD_SQL, "columns": ["severity_label", "total_area_ha"],
-        "rows": [["alert", 12.0]], "row_count": 1, "truncated": False,
+        "rows": [{"severity_label": "alert", "total_area_ha": 12.0}], "units": {"total_area_ha": "hectares"},
+        "row_count": 1, "truncated": False,
     }
     assert res.to_api_payload() == {
         "sql": GOOD_SQL, "columns": ["severity_label", "total_area_ha"],
@@ -392,7 +395,8 @@ def test_query_database_round_trip():
     assert res.to_api_dict()["query"] == res.query
     assert res.job_id is None
     [tool_result] = [r for m in provider.calls[1].messages if isinstance(m, ToolResults) for r in m.results]
-    assert tool_result.response["rows"] == [["alert", 12.0]]
+    assert tool_result.response["rows"] == [{"severity_label": "alert", "total_area_ha": 12.0}]
+    assert tool_result.response["units"] == {"total_area_ha": "hectares"}
     # the sub-agent saw the question only, not the orchestrator's conversation
     assert sub_provider.calls[0].messages == [UserMessage(text="ettari in allerta?")]
 
@@ -417,3 +421,150 @@ def test_query_database_gets_session_area_hint():
     agent.run("which analyses overlap this area?", "s1")
     text = sub_provider.calls[0].messages[0].text
     assert "Firenze, Toscana, Italia" in text and "west=11.15" in text and "north=43.83" in text
+
+
+# ---------------------------------------------------------------- final and lookup queries
+
+LOOKUP_SQL = "SELECT analysis_id FROM agent.analyses LIMIT 3"
+FAN_OUT_SQL = ("SELECT sum(m.total_area_ha) AS a FROM agent.analysis_severity_summary m "
+               "JOIN agent.analysis_severity_summary n ON n.severity_label = m.severity_label LIMIT 1")
+ADVISED_SQL = "SELECT severity_label, total_area_ha FROM agent.analysis_severity_summary LIMIT 7"
+EMPTY = QueryResult(columns=["severity_label"], rows=[], row_count=0, truncated=False)
+NULL_ROW = QueryResult(columns=["area_ha"], rows=[[None]], row_count=1, truncated=False)
+MANY_ROWS = QueryResult(columns=["analysis_id"], rows=[[str(i)] for i in range(30)], row_count=30, truncated=False)
+
+
+def lookup(sql=LOOKUP_SQL):
+    return ModelTurn(tool_calls=[ToolCall("run_sql", {"sql": sql, "purpose": "lookup"})])
+
+
+def feedback(provider, call_index):
+    return provider.calls[call_index].messages[-1].results[0].response
+
+
+def test_run_sql_asks_for_the_purpose():
+    spec = DATA_TOOL_SPECS[0]
+    assert spec.parameters["required"] == ["sql", "purpose"]
+    assert spec.parameters["properties"]["purpose"]["enum"] == ["final", "lookup"]
+
+
+def test_lookup_rows_go_back_to_the_model_and_are_not_the_answer():
+    agent, provider, executor = make([lookup(), run_sql(GOOD_SQL)], MANY_ROWS, ROWS)
+    res = agent.answer("q")
+    seen = feedback(provider, 1)
+    assert seen["purpose"] == "lookup" and seen["row_count"] == 30 and len(seen["rows"]) == 20
+    assert "not the answer" in seen["note"]
+    assert res.status == "ok" and res.sql == GOOD_SQL and res.rows == ROWS.rows
+    assert [(a.stage, a.failed) for a in res.attempts] == [("lookup", False), ("", False)]
+    assert executor.executed == [LOOKUP_SQL, GOOD_SQL]
+
+
+def test_a_third_lookup_is_not_executed():
+    agent, provider, executor = make([lookup(), lookup(), lookup(), run_sql(GOOD_SQL)], MANY_ROWS, MANY_ROWS, ROWS)
+    res = agent.answer("q")
+    assert "purpose final" in feedback(provider, 3)["error"]
+    assert res.status == "ok" and executor.executed == [LOOKUP_SQL, LOOKUP_SQL, GOOD_SQL]
+    assert not any(a.failed for a in res.attempts)
+
+
+def test_the_turn_cap_ends_an_endless_lookup():
+    agent, provider, executor = make([lookup()] * 20, MANY_ROWS, MANY_ROWS)
+    res = agent.answer("q")
+    assert res.status == "failed" and res.failure == "gave_up" and len(provider.calls) == MAX_TURNS == 8
+    assert f"gave up after {MAX_TURNS} model turns" in res.error
+    assert len(executor.executed) == 2
+
+
+@pytest.mark.parametrize("purpose", ["lookup", "final", "whatever"])
+def test_the_gate_comes_first_whatever_the_purpose(purpose):
+    turn = ModelTurn(tool_calls=[ToolCall("run_sql", {"sql": "DELETE FROM jobs", "purpose": purpose})])
+    agent, _, executor = make([turn] * 3)
+    res = agent.answer("q")
+    assert res.status == "failed" and res.gate_rejections == 3 and executor.executed == []
+
+
+@pytest.mark.parametrize("args", [{}, {"purpose": "answer"}, {"purpose": None}])
+def test_a_missing_or_unknown_purpose_is_final(args):
+    turn = ModelTurn(tool_calls=[ToolCall("run_sql", {"sql": GOOD_SQL, **args})])
+    agent, _, _ = make([turn], ROWS)
+    res = agent.answer("q")
+    assert res.status == "ok" and len(res.attempts) == 1
+
+
+def test_advice_is_sent_once_and_the_query_is_then_accepted():
+    agent, provider, executor = make([run_sql(ADVISED_SQL), run_sql(ADVISED_SQL)], ROWS)
+    res = agent.answer("q")
+    assert "mapped_zones_area_ha" in feedback(provider, 1)["review"]
+    assert res.status == "ok" and executor.executed == [ADVISED_SQL]
+    assert [(a.stage, a.failed) for a in res.attempts] == [("review", False), ("", False)]
+
+
+def test_advice_does_not_use_up_attempts():
+    bad = run_sql("DELETE FROM jobs")
+    agent, _, _ = make([run_sql(ADVISED_SQL), bad, bad, run_sql(ADVISED_SQL)], ROWS)
+    assert agent.answer("q").status == "ok"
+
+
+def test_a_blocking_finding_counts_as_an_attempt():
+    agent, provider, executor = make([run_sql(FAN_OUT_SQL)] * 5)
+    res = agent.answer("q")
+    assert "scalar subquery" in feedback(provider, 1)["error"]
+    assert res.status == "failed" and len(provider.calls) == MAX_SQL_ATTEMPTS and executor.executed == []
+    assert [a.stage for a in res.attempts] == ["review"] * 3 and all(a.failed for a in res.attempts)
+    assert "gave up after 3 attempts" in res.error and res.gate_rejections == 0
+
+
+def test_an_empty_result_is_checked_once():
+    agent, provider, _ = make([run_sql(GOOD_SQL), run_sql(GOOD_SQL)], EMPTY, NULL_ROW)
+    res = agent.answer("q")
+    assert "no rows" in feedback(provider, 1)["review"]
+    assert res.status == "ok" and res.rows == [[None]]
+    assert [(a.stage, a.failed) for a in res.attempts] == [("empty", False), ("", False)]
+
+
+def test_a_second_empty_result_is_accepted():
+    agent, provider, _ = make([run_sql(GOOD_SQL), run_sql(GOOD_SQL)], EMPTY, EMPTY)
+    res = agent.answer("q")
+    assert res.status == "ok" and res.rows == [] and len(provider.calls) == 2
+
+
+@pytest.mark.parametrize("after", [
+    [refuse("nothing there")],
+    [run_sql("DELETE FROM jobs")] * 3,
+    [ProviderError("down")],
+    [lookup()] * 8,
+], ids=["refusal", "attempts", "provider", "turns"])
+def test_the_empty_result_is_kept_when_nothing_better_follows(after):
+    agent, _, _ = make([run_sql(GOOD_SQL), *after], EMPTY, ROWS, ROWS)
+    res = agent.answer("q")
+    assert res.status == "ok" and res.rows == [] and res.sql == GOOD_SQL and res.model == "m"
+    assert res.attempts[0].stage == "empty"
+
+
+def test_the_prompt_carries_the_guide_between_the_rules_and_the_views():
+    agent, _, _ = make([])
+    prompt = agent.system_prompt()
+    body = data_skill_registry().load("eo-sql-answers").body.strip()
+    assert prompt.index("RULES") < prompt.index("GUIDE\n" + body) < prompt.index("VIEWS\n")
+    assert 'purpose "final" are the answer as is' in prompt
+
+
+def test_the_data_skill_stays_out_of_the_orchestrator_and_mcp():
+    assert "eo-sql-answers" in data_skill_registry().names()
+    assert "eo-sql-answers" not in default_registry().names()
+    from tests.test_mcp_server import Harness as McpHarness  # it imports this module
+
+    listed = json.dumps(McpHarness().modern("resources/list").json()["result"])
+    assert "skill://eo-brain/" in listed and "eo-sql-answers" not in listed
+
+
+@pytest.mark.parametrize("rows, noted", [(EMPTY, True), (NULL_ROW, False)], ids=["no-rows", "a-null-row"])
+def test_an_empty_answer_tells_the_orchestrator_to_stop_asking(rows, noted):
+    data_agent, _, _ = make([run_sql(GOOD_SQL)] * 2, rows, rows)
+    agent, provider = orchestrator([query("q"), ModelTurn(text="ok")], data_agent)
+    res = agent.run("q", "s1")
+    [seen] = [r.response for m in provider.calls[1].messages if isinstance(m, ToolResults) for r in m.results]
+    assert seen["status"] == "ok" and ("note" in seen) is noted
+    if noted:
+        assert seen["note"].startswith("No rows: no stored analysis matches") and "tell the user" in seen["note"]
+    assert "note" not in res.query

@@ -6,7 +6,6 @@ Uses Dask for distributed computing to handle large areas without OOM.
 """
 
 import os
-import sys
 import asyncio
 import logging
 import math

@@ -64,6 +64,8 @@ services:
       - ./backend/eo_brain:/app/eo_brain
       # The catalog the toolbox service serves, for the in-process fallback.
       - ./mcp-toolbox/tools.yaml:/app/mcp-toolbox/tools.yaml:ro
+      # Demo data on demand: docker compose exec api python scripts/seed_demo.py
+      - ./scripts:/app/scripts:ro
       - eo_brain_output:/app/output
     depends_on:
       db:

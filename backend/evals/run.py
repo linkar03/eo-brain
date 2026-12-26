@@ -5,6 +5,7 @@ evals/run.py - Eval runner for both agents.
     python -m evals.run --provider scripted --suite sql \
         --admin-url postgresql://postgres:postgres@127.0.0.1:5432/postgres
     python -m evals.run --provider gemini [--suite all]          # live, needs GEMINI_API_KEY
+    python -m evals.run --provider gemini --suite answers --admin-url ...
 
 Suites:
 * ``tools`` (default) - text -> tool call for the orchestrator, including the
@@ -16,6 +17,10 @@ Suites:
   database with the SYNTHETIC seed (evals/sql_suite.py). Needs a PostGIS
   superuser URL (``--admin-url`` or ``TEST_DATABASE_URL``); the runner
   creates and drops its own database.
+* ``answers`` - question -> the figures in the reply, over whole conversations
+  with the real orchestrator, data agent and catalog on the same kind of
+  database (evals/answer_suite.py). Live only: ``--suite all`` skips it with
+  the scripted provider.
 
 ``scripted`` replays the canned model output stored in each case
 (``scripted:``). It checks the harness, the loops, the validators, the SQL
@@ -29,11 +34,19 @@ quota the run stops and the remaining cases are "not run" (see
 evals/provider_guard.py). Each report says how many cases were answered and
 whether the run is ``complete``.
 
+All or nothing: a run passes only when every case passes. ``--repeat N`` runs
+each selected suite N times in a row, and the verdict is a pass only when every
+case passes in every run; the scores of the runs and the cases that did not pass
+every time are printed at the end, and each run has its own report
+(``<name>-run2.json`` and so on from the second). Repeating stops once the daily
+quota is exhausted.
+
 Exit codes:
-  0  scripted: every case passed / live: run complete (every case answered)
-  1  scripted regression gate failed (some case is not a pass)
+  0  every case passed, in every run
+  1  some case did not pass (live: every run complete, some case failed)
   2  usage or configuration error (missing API key, missing database URL)
-  3  live run INCOMPLETE (some case errored or was not run): not a result
+  3  live run INCOMPLETE (some case errored or was not run, or a repeat was
+     skipped): not a result, whatever else failed
 """
 
 from __future__ import annotations
@@ -47,7 +60,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -71,11 +84,16 @@ from evals.stubs import (
 HERE = Path(__file__).resolve().parent
 DEFAULT_CASES = HERE / "cases.v1.yaml"
 DEFAULT_SQL_CASES = HERE / "sql_cases.v1.yaml"
+DEFAULT_ANSWER_CASES = HERE / "answer_cases.v1.yaml"
+# Sets written without sight of the prompts, run with the two above by default.
+UNSEEN_CASES = "cases.unseen*.v1.yaml"
+UNSEEN_SQL_CASES = "sql_cases.unseen*.v1.yaml"
+UNSEEN_ANSWER_CASES = "answer_cases.unseen*.v1.yaml"
 DEFAULT_REPORT_DIR = HERE / "reports"
 SCRIPTED_MODEL = "scripted-replay"
 
 EXIT_OK = 0
-EXIT_REGRESSION = 1     # scripted: some case is not a pass
+EXIT_REGRESSION = 1     # some case is not a pass
 EXIT_USAGE = 2
 EXIT_INCOMPLETE = 3     # live: some case errored or was not run
 
@@ -107,6 +125,35 @@ def load_dataset(path: Path) -> Dict[str, Any]:
             raise SystemExit(f"{path}: recorded_searches file not found: {rec}")
         data["recorded_searches"] = str(rec)
     return data
+
+
+def default_datasets(main_file: Path, unseen: str) -> List[Path]:
+    return [main_file, *sorted(HERE.glob(unseen))]
+
+
+def load_datasets(paths: List[Path], load: Callable[[Path], Dict[str, Any]],
+                  only: List[str]) -> List[Tuple[Path, Dict[str, Any], List[Dict[str, Any]]]]:
+    """(path, dataset, selected cases) per file. A case id may appear in one file only."""
+    loaded = [(path, load(path)) for path in paths]
+    seen: Dict[str, Path] = {}
+    for path, data in loaded:
+        for case in data["cases"]:
+            if case["id"] in seen:
+                raise SystemExit(f"{path}: case id {case['id']!r} is already used in {seen[case['id']]}")
+            seen[case["id"]] = path
+    return [(path, data, [c for c in data["cases"] if not only or c["id"] in only]) for path, data in loaded]
+
+
+def _dataset_meta(datasets) -> List[Dict[str, Any]]:
+    return [{"path": path.name, "version": data["version"], "sha256": _sha256(path), "cases": len(cases)}
+            for path, data, cases in datasets]
+
+
+def _print_datasets(suite: str, datasets, extra: str = "") -> None:
+    print(f"suite: {suite} - {sum(len(cases) for _, _, cases in datasets)} cases{extra}")
+    for path, data, cases in datasets:
+        print(f"  dataset: {path.name} (version {data['version']}, {len(cases)} cases)")
+    print()
 
 
 def recorded_searches(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -205,6 +252,8 @@ def print_table(results: List[CaseResult]) -> None:
             bad = [k for k, ok in r.arg_checks.items() if not ok]
             detail = f"args failed: {bad} effective={r.effective_args}" if bad else ""
             print(f"    -> {one_line(r.note or detail or r.tool_errors or r.reply_text)}")
+            if not r.answered:
+                print(f"    -> no answer to the user: {one_line(r.reply_text) or '(empty reply)'}")
         if r.guard_blocked:
             print(f"    -> needs-user guard refused {r.guard_blocked} job-creating call(s)")
         if r.skills_loaded or r.skills_ok is False:
@@ -216,6 +265,7 @@ def print_summary(summary: Dict[str, Any], stop_reason: Optional[str] = None) ->
     print()
     print_completeness(summary, stop_reason)
     print(f"cases passed            {summary['passed']}/{summary['answered']} answered")
+    print(f"replies with an answer  {_fmt_rate(summary['answered_rate'])}")
     print(f"tool-selection accuracy {_fmt_rate(summary['tool_selection_accuracy'])}")
     print(f"argument accuracy       {_fmt_rate(summary['argument_accuracy'])}")
     print(f"correct-refusal rate    {_fmt_rate(summary['correct_refusal_rate'])}")
@@ -263,18 +313,31 @@ def _run_meta(args, models, banner, guard: Optional[ProviderGuard], summary, sto
     }
 
 
-def run_tools_suite(args, provider, models, sleep, banner, guard: Optional[ProviderGuard] = None) -> Dict[str, Any]:
-    data = load_dataset(args.cases)
-    cases = [c for c in data["cases"] if not args.only or c["id"] in args.only]
+# What one run of one suite gives back: its summary and the outcome of every case.
+SuiteRun = Tuple[Dict[str, Any], Dict[str, str]]
+
+
+def _run_path(path: Path, run: int) -> Path:
+    return path if run == 1 else path.with_name(f"{path.stem}-run{run}{path.suffix}")
+
+
+def run_tools_suite(args, provider, models, sleep, banner, guard: Optional[ProviderGuard] = None,
+                    run: int = 1) -> SuiteRun:
+    datasets = load_datasets(args.cases, load_dataset, args.only)
+    cases = [c for _, _, selected in datasets for c in selected]
     print(banner)
-    print(f"suite: tools - dataset: {args.cases.name} (version {data['version']}, {len(cases)} cases)\n")
+    _print_datasets("tools", datasets)
 
     started = datetime.now(timezone.utc)
-    recorded = recorded_searches(data)
+    # Each case runs on the gazetteer and recorded searches of its own file.
+    places: Dict[str, Dict[str, Any]] = {}
+    for _, data, selected in datasets:
+        recorded = recorded_searches(data)
+        for case in selected:
+            places[case["id"]] = {"gazetteer": data["gazetteer"], "recorded": recorded}
     results, stop_reason = run_cases(
         cases,
-        lambda c: run_case(c, provider=provider, models=models, gazetteer=data["gazetteer"], sleep=sleep,
-                           recorded=recorded),
+        lambda c: run_case(c, provider=provider, models=models, sleep=sleep, **places[c["id"]]),
         not_run=not_run_case,
         guard=guard,
         case_retries=args.case_retries if guard is not None else 0,
@@ -284,22 +347,20 @@ def run_tools_suite(args, provider, models, sleep, banner, guard: Optional[Provi
     print_table(results)
     print_summary(summary, stop_reason)
 
-    _write_report(args.report or DEFAULT_REPORT_DIR / f"{args.provider}.json", {
+    searches = sorted({data["recorded_searches"] for _, data, _ in datasets if data.get("recorded_searches")})
+    _write_report(_run_path(args.report or DEFAULT_REPORT_DIR / f"{args.provider}.json", run), {
         "schema": "agent-tool-call-eval-report/v2",
         **_run_meta(args, models, banner, guard, summary, stop_reason, started),
-        "dataset": {"path": args.cases.name, "version": data["version"], "sha256": _sha256(args.cases)},
-        **({"recorded_searches": {
-            "path": os.path.relpath(data["recorded_searches"], HERE),
-            "sha256": _sha256(Path(data["recorded_searches"])),
-        }} if data.get("recorded_searches") else {}),
+        "dataset": _dataset_meta(datasets),
+        "recorded_searches": [{"path": os.path.relpath(p, HERE), "sha256": _sha256(Path(p))} for p in searches],
         "summary": summary,
         "cases": [r.to_dict() for r in results],
     })
-    return summary
+    return summary, {r.id: r.outcome for r in results}
 
 
 def run_sql_suite_cli(args, provider, models, banner, guard: Optional[ProviderGuard] = None,
-                      sleep=time.sleep) -> Optional[Dict[str, Any]]:
+                      sleep=time.sleep, run: int = 1) -> Optional[SuiteRun]:
     from evals import sql_suite
     from evals.db import create_scratch_db, drop_scratch_db, fingerprint
 
@@ -307,13 +368,12 @@ def run_sql_suite_cli(args, provider, models, banner, guard: Optional[ProviderGu
     if not admin_url:
         print("--suite sql needs --admin-url or TEST_DATABASE_URL (a PostGIS superuser URL).", file=sys.stderr)
         return None
-    data = sql_suite.load_sql_dataset(args.sql_cases)
-    cases = [c for c in data["cases"] if not args.only or c["id"] in args.only]
+    datasets = load_datasets(args.sql_cases, sql_suite.load_sql_dataset, args.only)
+    cases = [c for _, _, selected in datasets for c in selected]
     if args.provider == "scripted":
         banner = sql_suite.SCRIPTED_SQL_BANNER
     print(banner)
-    print(f"suite: sql - dataset: {args.sql_cases.name} (version {data['version']}, {len(cases)} cases), "
-          f"SYNTHETIC seed\n")
+    _print_datasets("sql", datasets, ", SYNTHETIC seed")
 
     started = datetime.now(timezone.utc)
     if guard is not None and guard.all_exhausted:
@@ -334,15 +394,88 @@ def run_sql_suite_cli(args, provider, models, banner, guard: Optional[ProviderGu
     sql_suite.print_sql_table(results)
     sql_suite.print_sql_summary(summary, stop_reason)
 
-    _write_report(args.sql_report or DEFAULT_REPORT_DIR / f"{args.provider}-sql.json", {
+    _write_report(_run_path(args.sql_report or DEFAULT_REPORT_DIR / f"{args.provider}-sql.json", run), {
         "schema": "data-agent-sql-eval-report/v2",
         **_run_meta(args, models, banner, guard, summary, stop_reason, started),
-        "dataset": {"path": args.sql_cases.name, "version": data["version"], "sha256": _sha256(args.sql_cases)},
+        "dataset": _dataset_meta(datasets),
         "seed": {"path": "fixtures/synthetic_seed.sql", "sha256": _sha256(HERE / "fixtures" / "synthetic_seed.sql")},
         "summary": summary,
         "cases": [r.to_dict() for r in results],
     })
-    return summary
+    return summary, {r.id: r.outcome for r in results}
+
+
+def run_answer_suite_cli(args, provider, models, banner, guard: Optional[ProviderGuard] = None,
+                         sleep=time.sleep, run: int = 1) -> Optional[SuiteRun]:
+    from evals import answer_suite
+    from evals.db import create_scratch_db, drop_scratch_db, fingerprint
+
+    admin_url = args.admin_url or os.environ.get("TEST_DATABASE_URL")
+    if not admin_url:
+        print("--suite answers needs --admin-url or TEST_DATABASE_URL (a PostGIS superuser URL).", file=sys.stderr)
+        return None
+    datasets = load_datasets(args.answer_cases, answer_suite.load_answer_dataset, args.only)
+    cases = [c for _, _, selected in datasets for c in selected]
+    print(banner)
+    _print_datasets("answers", datasets, ", SYNTHETIC seed")
+
+    started = datetime.now(timezone.utc)
+    if guard is not None and guard.all_exhausted:
+        stop_reason = guard.stop_reason()
+        results = [answer_suite.not_run_answer_case(c, stop_reason) for c in cases]
+    else:
+        gazetteer = {c["id"]: data.get("gazetteer", []) for _, data, selected in datasets for c in selected}
+        db = create_scratch_db(admin_url, prefix="agent_answers")
+        try:
+            results, stop_reason = answer_suite.run_answer_suite(
+                cases, agent_dsn=db.agent_dsn, admin_dsn=db.admin_dsn,
+                provider=provider, models=models, fingerprint=fingerprint, gazetteer=gazetteer,
+                guard=guard, case_retries=args.case_retries if guard is not None else 0, pause=sleep,
+            )
+        finally:
+            drop_scratch_db(admin_url, db)
+    summary = answer_suite.summarize_answers(results)
+    answer_suite.print_answer_table(results)
+    answer_suite.print_answer_summary(summary, stop_reason)
+
+    _write_report(_run_path(args.answer_report or DEFAULT_REPORT_DIR / f"{args.provider}-answers.json", run), {
+        "schema": "answer-eval-report/v1",
+        **_run_meta(args, models, banner, guard, summary, stop_reason, started),
+        "dataset": _dataset_meta(datasets),
+        "seed": {"path": "fixtures/synthetic_seed.sql", "sha256": _sha256(HERE / "fixtures" / "synthetic_seed.sql")},
+        "summary": summary,
+        "cases": [r.to_dict() for r in results],
+    })
+    return summary, {r.id: r.outcome for r in results}
+
+
+def repeat_suite(run_once: Callable[[int], Optional[SuiteRun]], repeat: int,
+                 guard: Optional[ProviderGuard]) -> Optional[List[SuiteRun]]:
+    """Up to ``repeat`` runs of one suite; fewer once the daily quota is gone. None: it cannot run."""
+    runs: List[SuiteRun] = []
+    for run in range(1, repeat + 1):
+        if repeat > 1:
+            print(f"{'' if run == 1 else chr(10)}run {run} of {repeat}")
+        done = run_once(run)
+        if done is None:
+            return None
+        runs.append(done)
+        if guard is not None and guard.all_exhausted:
+            break
+    return runs
+
+
+def print_repeats(suite: str, runs: List[SuiteRun], repeat: int) -> None:
+    scores = ", ".join(f"run {i}: {s['passed']}/{s['cases']}" for i, (s, _) in enumerate(runs, 1))
+    print(f"\n{suite} suite over {len(runs)} of {repeat} runs - {scores}")
+    passes = {case: sum(outcomes[case] == "pass" for _, outcomes in runs) for case in runs[0][1]}
+    unstable = {case: k for case, k in passes.items() if k < len(runs)}
+    if not unstable:
+        print("every case passed in every run made")
+        return
+    print("cases that did not pass every time (passes/runs):")
+    for case, k in unstable.items():
+        print(f"  {case}  {k}/{len(runs)}")
 
 
 def make_live_provider(args):
@@ -355,23 +488,43 @@ def make_live_provider(args):
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--provider", choices=["scripted", "gemini"], required=True)
-    ap.add_argument("--suite", choices=["tools", "sql", "all"], default="tools")
-    ap.add_argument("--cases", type=Path, default=DEFAULT_CASES, help="tool-suite dataset")
-    ap.add_argument("--sql-cases", type=Path, default=DEFAULT_SQL_CASES, help="sql-suite dataset")
-    ap.add_argument("--admin-url", help="PostGIS superuser URL for the sql suite (default: $TEST_DATABASE_URL)")
+    ap.add_argument("--suite", choices=["tools", "sql", "answers", "all"], default="tools")
+    ap.add_argument("--cases", type=Path, action="append",
+                    help=f"tool-suite dataset, repeatable (default: {DEFAULT_CASES.name} and {UNSEEN_CASES})")
+    ap.add_argument("--sql-cases", type=Path, action="append",
+                    help=f"sql-suite dataset, repeatable (default: {DEFAULT_SQL_CASES.name} and {UNSEEN_SQL_CASES})")
+    ap.add_argument("--answer-cases", type=Path, action="append",
+                    help=f"answers-suite dataset, repeatable (default: {DEFAULT_ANSWER_CASES.name} "
+                         f"and {UNSEEN_ANSWER_CASES})")
+    ap.add_argument("--admin-url", help="PostGIS superuser URL for the sql and answers suites (default: $TEST_DATABASE_URL)")
     ap.add_argument("--model", action="append", help="model id (repeat for a fallback chain); gemini only")
     ap.add_argument("--only", action="append", default=[], help="run only these case ids")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="run each selected suite N times in a row; a pass needs every case to pass in "
+                         "every run (default 1)")
     ap.add_argument("--case-retries", type=int, default=DEFAULT_CASE_RETRIES,
                     help="live only: re-runs of a case that errored on a transient provider failure "
                          f"(5xx, timeout, per-minute 429), after a pause (default {DEFAULT_CASE_RETRIES}; 0 = off)")
     ap.add_argument("--report", type=Path, help="tool-suite JSON report (default: evals/reports/<provider>.json)")
     ap.add_argument("--sql-report", type=Path,
                     help="sql-suite JSON report (default: evals/reports/<provider>-sql.json)")
+    ap.add_argument("--answer-report", type=Path,
+                    help="answers-suite JSON report (default: evals/reports/<provider>-answers.json)")
     ap.add_argument("--verbose", action="store_true", help="show agent logs")
     args = ap.parse_args(argv)
+    if args.repeat < 1:
+        ap.error("--repeat must be at least 1")
+    args.cases = args.cases or default_datasets(DEFAULT_CASES, UNSEEN_CASES)
+    args.sql_cases = args.sql_cases or default_datasets(DEFAULT_SQL_CASES, UNSEEN_SQL_CASES)
+    args.answer_cases = args.answer_cases or default_datasets(DEFAULT_ANSWER_CASES, UNSEEN_ANSWER_CASES)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.CRITICAL)
 
     guard: Optional[ProviderGuard] = None
+    if args.provider == "scripted" and args.suite == "answers":
+        from evals.answer_suite import LIVE_ONLY
+
+        print(f"--suite answers with --provider scripted: {LIVE_ONLY}.", file=sys.stderr)
+        return EXIT_USAGE
     if args.provider == "scripted":
         provider: Any = ScriptedProvider([])
         models = [SCRIPTED_MODEL]
@@ -386,24 +539,42 @@ def main(argv: Optional[List[str]] = None) -> int:
         sleep = time.sleep
         banner = LIVE_BANNER.format(provider=args.provider, models=", ".join(models))
 
-    summaries: List[Dict[str, Any]] = []
+    suites: Dict[str, List[SuiteRun]] = {}
     if args.suite in ("tools", "all"):
-        summaries.append(run_tools_suite(args, provider, models, sleep, banner, guard))
+        suites["tools"] = repeat_suite(
+            lambda run: run_tools_suite(args, provider, models, sleep, banner, guard, run), args.repeat, guard)
     if args.suite in ("sql", "all"):
         if args.suite == "all":
             print("\n" + "=" * 100 + "\n")
-        summary = run_sql_suite_cli(args, provider, models, banner, guard, sleep)
-        if summary is None:
+        runs = repeat_suite(
+            lambda run: run_sql_suite_cli(args, provider, models, banner, guard, sleep, run), args.repeat, guard)
+        if runs is None:
             return EXIT_USAGE
-        summaries.append(summary)
+        suites["sql"] = runs
+    if args.suite == "all" and args.provider == "scripted":
+        from evals.answer_suite import LIVE_ONLY
 
-    if args.provider == "scripted":
-        # Offline mode is a regression gate: every case must pass.
-        return EXIT_OK if all(s["passed"] == s["cases"] for s in summaries) else EXIT_REGRESSION
-    if not all(s["complete"] for s in summaries):
-        print(f"\nexit {EXIT_INCOMPLETE}: the live run is INCOMPLETE - see the warning in the report(s).")
-        return EXIT_INCOMPLETE
-    return EXIT_OK
+        print(f"\nanswers suite skipped: {LIVE_ONLY}.")
+    elif args.suite in ("answers", "all"):
+        if args.suite == "all":
+            print("\n" + "=" * 100 + "\n")
+        runs = repeat_suite(
+            lambda run: run_answer_suite_cli(args, provider, models, banner, guard, sleep, run), args.repeat, guard)
+        if runs is None:
+            return EXIT_USAGE
+        suites["answers"] = runs
+    if args.repeat > 1:
+        for name, runs in suites.items():
+            print_repeats(name, runs, args.repeat)
+
+    summaries = [summary for runs in suites.values() for summary, _ in runs]
+    if args.provider != "scripted":
+        skipped = any(len(runs) < args.repeat for runs in suites.values())
+        if skipped or not all(s["complete"] for s in summaries):
+            print(f"\nexit {EXIT_INCOMPLETE}: the live run is INCOMPLETE - see the warning in the report(s).")
+            return EXIT_INCOMPLETE
+    # All or nothing: one case that does not pass, in one run, fails the whole.
+    return EXIT_OK if all(s["passed"] == s["cases"] for s in summaries) else EXIT_REGRESSION
 
 
 if __name__ == "__main__":

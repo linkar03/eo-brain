@@ -32,6 +32,9 @@ Scoring rules (kept deliberately simple and documented in the README):
   of the scored turn with its arguments and outcome). With
   ``expect.place_choice: true`` it must also have asked the user to choose
   a place: some call returned a needs-user result listing candidates.
+* A case (tool call or refusal) also fails when the user got no answer: the
+  final reply is empty, or is one of the agent's "nothing to say" texts, or
+  says that the request is being processed (``answered``).
 * A case whose model call failed (no model in the chain produced an answer,
   in the scored turn or in a setup turn) is outcome "error": it is neither a
   pass nor a fail, and it is left out of every rate below. Cases skipped
@@ -50,13 +53,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-from eo_brain.agent.brain import SKILL_TOOLS
+from eo_brain.agent.brain import _NO_ANSWER_TEXT, _NO_RESPONSE_TEXT, SKILL_TOOLS
 from eo_brain.agent.validators import ValidationError, resolve_algorithm
 from evals.provider_guard import completeness
 from evals.stubs import contains_phrase
 
 DEFAULT_DAYS_BACK = 30
 JOB_TOOLS = {"launch_analysis", "rerun_with_different_algorithm"}
+# Replies that leave the user without an answer. The last one is what the agent
+# said at a round cap until 2026-12-22, and a model may still write it.
+_NON_ANSWERS = (_NO_ANSWER_TEXT, _NO_RESPONSE_TEXT)
+_STALL_TEXT = "Analysis request is being processed."
+
+
+def is_answer(reply: str) -> bool:
+    text = (reply or "").strip()
+    return bool(text) and text not in _NON_ANSWERS and not text.startswith(_STALL_TEXT)
 
 
 @dataclass
@@ -89,6 +101,7 @@ class CaseResult:
     guard_blocked: int = 0        # job-creating calls refused by the needs-user guard
     skills_loaded: List[str] = field(default_factory=list)  # skills read in the scored turn
     skills_ok: Optional[bool] = None  # None when the case sets no expect.skills_loaded
+    answered: bool = True         # the final reply says something (see is_answer)
 
     def __post_init__(self):
         if not self.outcome:
@@ -203,7 +216,7 @@ def _empty_result(case: Dict[str, Any], *, outcome: str, **extra) -> CaseResult:
         id=case["id"], lang=case.get("lang", "?"), kind=expect["type"],
         expected_tool=_expected_label(expect), called_tools=[], effective_args={}, arg_checks={},
         job_created=False, tool_ok=None, args_ok=None, refused_ok=None, passed=False,
-        tags=list(case.get("tags", [])), outcome=outcome,
+        tags=list(case.get("tags", [])), outcome=outcome, answered=False,
     )
     fields.update(extra)
     return CaseResult(**fields)
@@ -254,6 +267,7 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
     loaded = list(getattr(agent_result, "skills_loaded", []))
     skills_ok = skills_check(expect, loaded)
 
+    answered_user = is_answer(agent_result.text)
     base = dict(
         id=case["id"],
         lang=case.get("lang", "?"),
@@ -269,6 +283,7 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
         guard_blocked=sum(1 for c in log if c["blocked"]),
         skills_loaded=loaded,
         skills_ok=skills_ok,
+        answered=answered_user,
     )
 
     if kind == "refusal":
@@ -278,7 +293,7 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
         return CaseResult(
             expected_tool=None, effective_args={}, arg_checks={},
             tool_ok=None, args_ok=None, refused_ok=ok,
-            passed=ok and skills_ok is not False and not note, **base,
+            passed=ok and skills_ok is not False and answered_user and not note, **base,
         )
 
     tools = expected_tools(expect)
@@ -302,7 +317,8 @@ def score_case(case: Dict[str, Any], agent_result, note: str = "") -> CaseResult
     return CaseResult(
         expected_tool=expected_tool, effective_args=eff, arg_checks=checks,
         tool_ok=tool_ok, args_ok=args_ok, refused_ok=None,
-        passed=bool(tool_ok and args_ok and job_ok and skills_ok is not False and not note), **base,
+        passed=bool(tool_ok and args_ok and job_ok and skills_ok is not False and answered_user and not note),
+        **base,
     )
 
 
@@ -321,6 +337,8 @@ def summarize(results: List[CaseResult]) -> Dict[str, Any]:
         **completeness(results),
         "passed": sum(r.outcome == "pass" for r in results),
         "failed": sum(r.outcome == "fail" for r in results),
+        # "answered" (completeness) counts cases the model was reached for; this, replies that say something.
+        "answered_rate": _ratio(sum(r.answered for r in answered), len(answered)),
         "tool_selection_accuracy": _ratio(sum(bool(r.tool_ok) for r in tool_cases), len(tool_cases)),
         "argument_accuracy": _ratio(sum(bool(r.args_ok) for r in tool_cases), len(tool_cases)),
         "correct_refusal_rate": _ratio(sum(bool(r.refused_ok) for r in refusal_cases), len(refusal_cases)),

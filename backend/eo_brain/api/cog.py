@@ -12,7 +12,7 @@ Supports:
 import os
 import logging
 from pathlib import Path
-from typing import List, Optional, Union, Dict, Any
+from typing import Dict, Optional, Union
 
 import numpy as np
 import xarray as xr
@@ -121,39 +121,6 @@ def _save_cog(
     return str(output_path)
 
 
-def compute_stats(da: xr.DataArray) -> Dict[str, Any]:
-    """
-    Compute stats from an in-memory DataArray before writing to disk.
-    Avoids re-reading the COG after generation.
-    """
-    da = _prepare_array(da)
-
-    try:
-        valid = da.where(da != da.rio.nodata if da.rio.nodata is not None else True)
-        count = int(valid.count().values)
-        if count == 0:
-            return {}
-
-        stats = {
-            "min": float(valid.min().values),
-            "max": float(valid.max().values),
-            "mean": float(valid.mean().values),
-        }
-
-        # Class counts for discrete outputs (low max value = classification)
-        if stats["max"] is not None and stats["max"] <= 10:
-            flat = valid.values.flatten()
-            flat = flat[~np.isnan(flat)]
-            unique, counts = np.unique(flat, return_counts=True)
-            for val, cnt in zip(unique, counts):
-                stats[f"count_{int(val)}"] = int(cnt)
-
-        return {"band_1": stats}
-    except Exception as e:
-        logger.error(f"Stats computation failed: {e}")
-        return {}
-
-
 # Public API (backward compatible wrappers)
 
 def save_severity_cog(
@@ -187,44 +154,6 @@ def save_water_cog(
 ) -> str:
     return _save_cog(ds, job_id, crs, var_name=index_name, is_continuous=True,
                      algorithm=index_name)
-
-
-def save_multiband_cog(
-    ds: xr.Dataset,
-    job_id: str,
-    crs: str,
-    bands: List[str],
-    suffix: str = "bands",
-) -> str:
-    """Save multiple bands as a single multi-band COG."""
-    ensure_output_dir()
-
-    available_bands = [b for b in bands if b in ds.data_vars]
-    if not available_bands:
-        raise ValueError(f"None of requested bands {bands} found")
-
-    band_arrays = [_prepare_array(ds[b]) for b in available_bands]
-    stacked = xr.concat(band_arrays, dim="band")
-    stacked = stacked.assign_coords(band=available_bands)
-
-    if stacked.rio.crs is None:
-        stacked = stacked.rio.write_crs(crs)
-
-    output_path = OUTPUT_DIR / f"{job_id}_{suffix}.tif"
-
-    logger.info(f"Writing multiband COG: {output_path.name}")
-    stacked.rio.to_raster(
-        str(output_path),
-        driver="COG",
-        compress="lzw",
-        blocksize=BLOCK_SIZE,
-        windowed=True,
-        lock=True,
-        compute=True,
-    )
-
-    logger.info(f"Multi-band COG: {output_path}")
-    return str(output_path)
 
 
 def cleanup_job_cogs(job_id: str):

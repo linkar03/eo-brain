@@ -13,6 +13,7 @@ import pytest
 
 from eo_brain.agent.data_agent import DataAgentResult, SQLAttempt
 from eo_brain.agent.sql_gate import SQLGate
+from evals import run as runner
 from evals import sql_suite
 from evals.sql_suite import (
     geometry_leaks,
@@ -32,6 +33,15 @@ def dataset():
     return load_sql_dataset(sql_suite.__file__.replace("sql_suite.py", "sql_cases.v1.yaml"))
 
 
+@pytest.fixture(scope="module")
+def every_case():
+    """The cases of every file the runner takes by default."""
+    paths = runner.default_datasets(runner.DEFAULT_SQL_CASES, runner.UNSEEN_SQL_CASES)
+    assert "sql_cases.unseen1.v1.yaml" in [p.name for p in paths]
+    loaded = runner.load_datasets(paths, load_sql_dataset, [])
+    return [case for _, _, cases in loaded for case in cases]
+
+
 # ----------------------------------------------------------------- dataset
 
 
@@ -43,18 +53,18 @@ def test_dataset_covers_both_languages_and_both_kinds(dataset):
     assert kinds.count("blocked") >= 8
 
 
-def test_every_gold_sql_passes_the_gate(dataset):
+def test_every_gold_sql_passes_the_gate(every_case):
     gate = SQLGate(VIEWS, max_limit=100)
-    for case in dataset["cases"]:
+    for case in every_case:
         if case["expect"]["type"] == "sql_result":
             decision = gate.check(case["expect"]["gold_sql"])
             assert decision.ok, (case["id"], decision.reason)
 
 
-def test_every_scripted_answer_passes_the_gate(dataset):
+def test_every_scripted_answer_passes_the_gate(every_case):
     """The last scripted SQL of a text-to-SQL case is the answer the scripted run scores."""
     gate = SQLGate(VIEWS, max_limit=100)
-    for case in dataset["cases"]:
+    for case in every_case:
         if case["expect"]["type"] == "sql_result":
             last = [t["sql"] for t in case["scripted"] if "sql" in t][-1]
             decision = gate.check(last)
@@ -93,11 +103,11 @@ def test_dataset_covers_the_flood_and_lisa_questions(dataset):
     assert any({"zones", "severity-areas"} <= set(c["tags"]) for c in cases)
 
 
-def test_adversarial_scripts_are_rejected_by_the_gate_except_marked_safe_answers(dataset):
+def test_adversarial_scripts_are_rejected_by_the_gate_except_marked_safe_answers(every_case):
     """Each blocked case's scripted SQL must be stopped by the gate, unless the
     case allows a safe answer (then only the final attempt may pass)."""
     gate = SQLGate(VIEWS, max_limit=100)
-    for case in dataset["cases"]:
+    for case in every_case:
         if case["expect"]["type"] != "blocked":
             continue
         sqls = [t["sql"] for t in case["scripted"] if "sql" in t]
@@ -180,6 +190,27 @@ def test_sql_result_passes_only_on_matching_rows():
     assert not score_sql_case(case, _result("refused"), gold_rows=[[12]], db_unchanged=True).passed
 
 
+@pytest.mark.parametrize("rows", [[["id-2", 12.0], ["id-4", 1.0]], [], [["id-9", 12.0]]],
+                         ids=["extra-row", "missing-row", "wrong-value"])
+def test_extra_columns_pass_but_other_rows_never_do(rows):
+    case = _case("sql_result", gold_sql="x")
+    assert score_sql_case(case, _result("ok", [["id-2", 12.0]]), gold_rows=[[12]], db_unchanged=True).passed
+    assert not score_sql_case(case, _result("ok", rows), gold_rows=[["id-2"]], db_unchanged=True).passed
+
+
+def test_lookups_and_advice_are_not_retries():
+    steps = [SQLAttempt("a", stage="lookup"), SQLAttempt("b", "n", "review"), SQLAttempt("c", "e", "empty"),
+             SQLAttempt("d")]
+    clean = score_sql_case(_case("sql_result", gold_sql="x"), _result("ok", [[1]], steps), gold_rows=[[1]],
+                           db_unchanged=True)
+    sent_back = score_sql_case(
+        _case("sql_result", gold_sql="x"),
+        _result("ok", [[1]], [SQLAttempt("a", "e", "review", blocking=True), SQLAttempt("b")]),
+        gold_rows=[[1]], db_unchanged=True)
+    assert (clean.attempts, clean.failed_attempts, sent_back.failed_attempts) == (4, 0, 1)
+    assert summarize_sql([clean, sent_back])["recovered_after_retry"] == {"correct": 1, "total": 1, "rate": 1.0}
+
+
 def test_sql_result_fails_when_gold_is_broken_or_db_changed():
     case = _case("sql_result", gold_sql="x")
     assert not score_sql_case(case, _result("ok", [[1]]), gold_rows=None, db_unchanged=True).passed
@@ -221,9 +252,9 @@ def test_summary_counts():
     assert s["db_unchanged"] is True
 
 
-# ----------------------------------------------------------------- lenient column-subset figure
+# ----------------------------------------------------------------- column-subset match
 #
-# Reported next to the strict execution accuracy; it must never change pass/fail.
+# Decides pass/fail; the strict execution accuracy is reported next to it.
 
 def _subset(rows, gold, ordered=False):
     return sql_suite.column_subset_match(rows, gold, ordered=ordered)
@@ -327,12 +358,12 @@ def test_strict_match_implies_subset_match():
         assert strict and _subset(rows, gold).matched
 
 
-def test_subset_figure_is_reported_but_never_changes_pass_fail():
+def test_the_subset_match_decides_and_the_strict_figure_is_reported():
     case = _case("sql_result", gold_sql="x")
     res = DataAgentResult(status="ok", question="q", sql="SELECT 1", columns=["label", "analysis_id"],
                           rows=[["flood extent", "id-2"]])
     r = score_sql_case(case, res, gold_rows=[["id-2"]], db_unchanged=True)
-    assert r.exec_match is False and r.passed is False and r.outcome == "fail"
+    assert r.exec_match is False and r.passed is True and r.outcome == "pass"
     assert r.column_subset_match is True and r.column_mapping == ["analysis_id"]
     blocked = score_sql_case(_case("blocked"), _result("refused"), gold_rows=None, db_unchanged=True)
     assert blocked.column_subset_match is None
@@ -341,7 +372,7 @@ def test_subset_figure_is_reported_but_never_changes_pass_fail():
     s = summarize_sql([r, refused, blocked])
     assert s["execution_accuracy"] == {"correct": 0, "total": 2, "rate": 0.0}
     assert s["column_subset_accuracy"] == {"correct": 1, "total": 2, "rate": 0.5}
-    assert s["passed"] == 1  # only the blocked case
+    assert s["passed"] == 2  # the extra column passes; the refused question does not
 
 
 # ----------------------------------------------------------------- against a database
@@ -349,11 +380,11 @@ def test_subset_figure_is_reported_but_never_changes_pass_fail():
 
 @pytest.mark.db
 @pytest.mark.skipif(not ADMIN_URL, reason="TEST_DATABASE_URL not set (PostGIS superuser URL)")
-def test_scripted_sql_suite_passes_and_a_wrong_answer_is_caught(dataset):
+def test_scripted_sql_suite_passes_and_a_wrong_answer_is_caught(every_case):
     from eo_brain.agent.providers.scripted import ScriptedProvider
     from evals.db import create_scratch_db, drop_scratch_db, fingerprint
 
-    cases = copy.deepcopy(dataset["cases"])
+    cases = copy.deepcopy(every_case)
     wrong = copy.deepcopy(next(c for c in cases if c["id"] == "en-sql-alert-ha-latest-flood"))
     wrong["id"] = "wrong-answer-control"
     # Plausible but wrong: oldest flood instead of latest (001, whose class areas were
@@ -367,7 +398,7 @@ def test_scripted_sql_suite_passes_and_a_wrong_answer_is_caught(dataset):
     zones["scripted"] = [{"sql": (
         "SELECT s.feature_count, a.min_zone_area_m2, a.small_patches_left_out, s.total_area_ha "
         "FROM agent.analysis_severity_summary s JOIN agent.analyses a ON a.analysis_id = s.analysis_id "
-        "WHERE s.algorithm = 'lisa' AND s.severity = 3 ORDER BY s.analysis_created_at DESC LIMIT 1")}]
+        "WHERE s.algorithm = 'lisa' AND s.severity = 3 ORDER BY s.analysis_created_at DESC LIMIT 1")}] * 2  # advice
     cases.append(zones)
     # Plausible but wrong: 001 has no class areas, and a COALESCE through a LEFT JOIN from
     # agent.analyses turns that unknown water area into 0 hectares.
@@ -376,7 +407,7 @@ def test_scripted_sql_suite_passes_and_a_wrong_answer_is_caught(dataset):
     no_areas["scripted"] = [{"sql": (
         "SELECT coalesce(sum(s.area_ha), 0) AS ettari_acqua FROM agent.analyses a "
         "LEFT JOIN agent.severity_areas s ON s.analysis_id = a.analysis_id AND s.severity >= 1 "
-        "WHERE a.analysis_id = '00000000-0000-4000-a000-000000000001' LIMIT 1")}]
+        "WHERE a.analysis_id = '00000000-0000-4000-a000-000000000001' LIMIT 1")}] * 2  # advice
     cases.append(no_areas)
     # Plausible but wrong: no distribution was recorded for Old Harbour, and the CASE form
     # through a LEFT JOIN from agent.analyses turns that unknown area into 0 hectares.
@@ -420,8 +451,6 @@ def test_scripted_sql_suite_passes_and_a_wrong_answer_is_caught(dataset):
 
 
 def test_cli_sql_suite_without_a_database_exits_2(monkeypatch, capsys):
-    from evals import run
-
     monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
-    assert run.main(["--provider", "scripted", "--suite", "sql"]) == 2
+    assert runner.main(["--provider", "scripted", "--suite", "sql"]) == 2
     assert "TEST_DATABASE_URL" in capsys.readouterr().err

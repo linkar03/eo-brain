@@ -1,25 +1,17 @@
 // @vitest-environment happy-dom
 // The agent's replies: a small Markdown subset is rendered, everything else is text.
 import { afterEach, describe, expect, it } from 'vitest';
-import { act } from 'react';
-import { createRoot, type Root } from 'react-dom/client';
+import { cleanup, render as mount } from '../test/fakes';
 import { AgentText } from './agentText';
 
-let container: HTMLDivElement;
-let root: Root;
+let container: HTMLElement;
 
 function render(text: string) {
-  container = document.createElement('div');
-  document.body.appendChild(container);
-  root = createRoot(container);
-  act(() => root.render(<AgentText text={text} />));
+  container = mount(<AgentText text={text} />).container;
   return container;
 }
 
-afterEach(() => {
-  act(() => root.unmount());
-  container.remove();
-});
+afterEach(cleanup);
 
 describe('AgentText', () => {
   it('renders **bold** without the asterisks', () => {

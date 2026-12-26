@@ -88,6 +88,15 @@ def test_request_shape():
     assert content.role == "user" and content.parts[0].text == "ndvi firenze"
 
 
+def test_a_request_without_tools_carries_no_tool_config():
+    client = FakeClient(_response(types.Part(text="ciao")))
+    GeminiProvider(client=client).generate(model="m", system_prompt="SYS", tools=[],
+                                           messages=[UserMessage("ndvi firenze")])
+    cfg = client.models.requests[0]["config"]
+    assert cfg.system_instruction == "SYS"
+    assert cfg.tools is None and cfg.automatic_function_calling is None
+
+
 def test_text_response():
     turn = _generate(GeminiProvider(client=FakeClient(_response(types.Part(text="a"), types.Part(text="b")))))
     assert turn.text == "a b" and turn.tool_calls == []

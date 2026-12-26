@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // The wiring, with the map (WebGL) replaced by a list of what it was given.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
 import App from './App';
 import apiClient from './api/client';
 import {
@@ -41,8 +42,6 @@ beforeEach(() => {
   localStorage.clear();
   installAudio();
   vi.spyOn(apiClient, 'getAlgorithms').mockResolvedValue({});
-  const deleteJob = vi.spyOn(apiClient, 'deleteJob');
-  deleteJob.mockResolvedValue();
   chatEvents = [doneEvent()];
   fetchMock = vi.fn(async (url: string) => {
     if (url.includes('/api/status')) return jsonResponse(status);
@@ -97,7 +96,7 @@ describe('App', () => {
     expect(container.querySelector('[data-subtitle]')?.textContent).toBe('Avvio l’analisi.');
 
     // the reply has finished playing when the job completes
-    FakeAudioContext.instances.forEach(c => c.sources.forEach(s => s.onended?.()));
+    act(() => { FakeAudioContext.instances.forEach(c => c.sources.forEach(s => s.onended?.())); });
     await advance(2000);
     expect(map(container).dataset.layers).toBe('a');
     expect(JSON.parse(calls('/api/tts')[1][1].body).text).toMatch(/mappa|map/);
@@ -108,6 +107,7 @@ describe('App', () => {
       { type: 'ui', bbox: BBOX, job_id: 'a', load_layer: { job_id: 'a', algorithm: 'ndvi', location: 'x', tile_url: '/t', vector_url: null } },
       doneEvent(),
     ];
+    const xhr = vi.spyOn(XMLHttpRequest.prototype, 'open');   // axios
     const { container } = await setup();
     click(buttonNamed(container, 'Chat (C)'));
     click(container.querySelector('[data-demo-chip]'));
@@ -115,7 +115,7 @@ describe('App', () => {
     expect(map(container).dataset.layers).toBe('a');
     click(buttonNamed(container, 'Rimuovi dalla mappa'));
     expect(map(container).dataset.layers).toBe('');
-    expect(apiClient.deleteJob).not.toHaveBeenCalled();
+    expect(xhr.mock.calls.some(c => String(c[0]).toUpperCase() === 'DELETE')).toBe(false);
     expect(fetchMock.mock.calls.some(c => c[1]?.method === 'DELETE')).toBe(false);
   });
 

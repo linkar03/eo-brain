@@ -189,11 +189,12 @@ class GeminiProvider:
         messages: Sequence[Message],
     ) -> Optional[ModelTurn]:
         t = self._types
-        config = t.GenerateContentConfig(
-            system_instruction=system_prompt,
-            tools=[self._tool(tools)],
-            automatic_function_calling=t.AutomaticFunctionCallingConfig(disable=True),
-        )
+        # Without tools the request carries neither: the model can only write text.
+        calling = {
+            "tools": [self._tool(tools)],
+            "automatic_function_calling": t.AutomaticFunctionCallingConfig(disable=True),
+        } if tools else {}
+        config = t.GenerateContentConfig(system_instruction=system_prompt, **calling)
         try:
             response = self._client.models.generate_content(
                 model=model,

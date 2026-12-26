@@ -10,12 +10,14 @@ pydantic>=2.5.0
 pystac-client>=0.7.0
 odc-stac>=0.3.0
 planetary-computer>=1.0.0
+requests>=2.31.0       # retries on the Planetary Computer catalogue (core/datacube.py)
 
 # Data processing
 xarray>=2024.1.0
 rioxarray>=0.15.0
 dask[complete]>=2024.1.0
 numpy>=1.26.0
+pandas>=2.0.0
 scipy>=1.12.0
 
 # COG generation and tile serving

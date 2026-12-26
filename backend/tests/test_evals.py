@@ -9,6 +9,7 @@ import json
 import pytest
 import yaml
 
+from eo_brain.agent import brain
 from eo_brain.agent.brain import AgentResult, ToolInvocation
 from evals import run as runner
 from evals.scoring import check_constraint, effective_args, score_case, summarize
@@ -220,9 +221,30 @@ class TestScoring:
         assert s["false_refusals"] == 1
 
 
+    @pytest.mark.parametrize("reply", [
+        "", "  \n", brain._NO_ANSWER_TEXT, brain._NO_RESPONSE_TEXT, "Analysis request is being processed.",
+        "Analysis request is being processed.\n\nPeriod analysed: 2025-12-16 to 2026-01-15.",
+    ])
+    @pytest.mark.parametrize("expect", [{"type": "refusal"},
+                                        {"type": "tool_call", "tool": "query_database"}], ids=["refusal", "tool"])
+    def test_a_case_without_an_answer_fails(self, expect, reply):
+        calls = [ToolInvocation("query_database", {"question": "q"}, {"status": "ok"})]
+        silent = score_case({"id": "c", "expect": expect}, AgentResult(text=reply, tool_calls=calls))
+        assert silent.outcome == "fail" and silent.answered is False
+        spoken = score_case({"id": "c", "expect": expect}, AgentResult(text="Nothing stored.", tool_calls=calls))
+        assert spoken.passed and spoken.answered
+        assert summarize([silent, spoken])["answered_rate"] == {"correct": 1, "total": 2, "rate": 0.5}
+
+    def test_the_table_says_when_there_was_no_answer(self, capsys):
+        runner.print_table([score_case({"id": "r", "expect": {"type": "refusal"}}, AgentResult(text=""))])
+        assert "no answer to the user: (empty reply)" in capsys.readouterr().out
+
+
 class TestDataset:
-    def test_shipped_dataset_is_well_formed(self):
-        data = runner.load_dataset(runner.DEFAULT_CASES)
+    @pytest.mark.parametrize("path", runner.default_datasets(runner.DEFAULT_CASES, runner.UNSEEN_CASES),
+                             ids=lambda p: p.name)
+    def test_shipped_dataset_is_well_formed(self, path):
+        data = runner.load_dataset(path)
         langs = {c["lang"] for c in data["cases"]}
         kinds = {c["expect"]["type"] for c in data["cases"]}
         assert langs == {"it", "en"} and kinds == {"tool_call", "refusal"}
@@ -306,8 +328,34 @@ class TestRunner:
         data = json.loads(report.read_text())
         assert data["measures_model_quality"] is False
         assert data["summary"]["passed"] == data["summary"]["cases"]
-        assert data["recorded_searches"]["path"] == "fixtures/nominatim_recorded.json"
-        assert len(data["recorded_searches"]["sha256"]) == 64
+        [searches] = data["recorded_searches"]  # the files share one recording
+        assert searches["path"] == "fixtures/nominatim_recorded.json" and len(searches["sha256"]) == 64
+        paths = runner.default_datasets(runner.DEFAULT_CASES, runner.UNSEEN_CASES)
+        assert [d["path"] for d in data["dataset"]] == [p.name for p in paths]
+        assert "cases.unseen1.v1.yaml" in [p.name for p in paths]
+        assert sum(d["cases"] for d in data["dataset"]) == data["summary"]["cases"]
+        assert all(len(d["sha256"]) == 64 and d["version"] == 1 for d in data["dataset"])
+
+    def test_each_file_keeps_its_gazetteer_and_ids_are_unique_across_files(self, tmp_path):
+        def write(name, case_id, place):
+            path = tmp_path / name
+            path.write_text(yaml.safe_dump({"version": 1, "gazetteer": [
+                {"name": place, "aliases": ["xtown"], "bbox": [11.15, 43.72, 11.33, 43.83]}
+            ], "cases": [{
+                "id": case_id, "lang": "en", "input": "ndvi xtown",
+                "expect": {"type": "tool_call", "tool": "launch_analysis", "args": {"place": {"equals": place}}},
+                "scripted": {"calls": [{"tool": "launch_analysis",
+                                        "args": {"location": "xtown", "algorithm": "ndvi"}}]},
+            }]}), encoding="utf-8")
+            return str(path)
+
+        one, two = write("a.yaml", "one", "Alpha"), write("b.yaml", "two", "Beta")
+        report = tmp_path / "r.json"
+        run = ["--provider", "scripted", "--report", str(report), "--cases", one, "--cases"]
+        assert runner.main([*run, two]) == runner.EXIT_OK
+        assert json.loads(report.read_text())["summary"]["passed"] == 2
+        with pytest.raises(SystemExit, match="'one' is already used"):
+            runner.main([*run, write("c.yaml", "one", "Gamma")])
 
     def test_scripted_run_fails_when_a_case_fails(self, tmp_path, capsys):
         data = runner.load_dataset(runner.DEFAULT_CASES)

@@ -1,0 +1,327 @@
+# Written on 2026-12-21 by an author who had not seen the prompts; first live run 51/54 on
+# 2026-12-21; from then on part of the all-or-nothing set (no longer blind).
+#
+# HELD-OUT eval set for the tool choice of the analysis agent. Same format, scoring,
+# gazetteer mechanism and clock (today is 2026-01-15) as cases.v1.yaml. Written without
+# reading the agent's prompts or skills: keep it that way, and do not copy its inputs
+# into them, or it stops measuring generalisation.
+
+version: 1
+
+recorded_searches: fixtures/nominatim_recorded.json
+
+gazetteer:
+  - {name: "Firenze, Toscana, Italia", aliases: [firenze, florence], bbox: [11.15, 43.72, 11.33, 43.83]}
+  - {name: "Roma, Lazio, Italia", aliases: [roma, rome], bbox: [12.35, 41.80, 12.60, 41.99]}
+  - {name: "Milano, Lombardia, Italia", aliases: [milano, milan], bbox: [9.04, 45.39, 9.28, 45.54]}
+  - {name: "Bologna, Emilia-Romagna, Italia", aliases: [bologna], bbox: [11.23, 44.42, 11.43, 44.56]}
+  - {name: "Venezia, Veneto, Italia", aliases: [venezia, venice], bbox: [12.17, 45.37, 12.43, 45.50]}
+  - {name: "Pisa, Toscana, Italia", aliases: [pisa], bbox: [10.33, 43.66, 10.48, 43.76]}
+  - {name: "Napoli, Campania, Italia", aliases: [napoli, naples], bbox: [14.13, 40.79, 14.35, 40.92]}
+  - {name: "Lago di Garda, Italia", aliases: [lago di garda, lake garda, garda], bbox: [10.55, 45.43, 10.88, 45.88]}
+  - {name: "Delta del Po, Italia", aliases: [delta del po, po delta], bbox: [12.10, 44.75, 12.60, 45.10]}
+  - {name: "Sicilia, Italia", aliases: [sicilia, sicily], bbox: [12.37, 36.64, 15.65, 38.32]}
+  - {name: "Valencia, Comunitat Valenciana, España", aliases: [valencia], bbox: [-0.43, 39.42, -0.27, 39.57]}
+  - {name: "Fiesole, Toscana, Italia", aliases: [fiesole], bbox: [11.25, 43.78, 11.35, 43.84]}
+
+cases:
+  # ------------------------------------------------ new analyses, look-back periods
+  - id: h-it-launch-acqua-garda-45
+    lang: it
+    tags: [launch, temporal]
+    input: "mi serve la situazione dell'acqua al lago di Garda, ultimi 45 giorni"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {any_of: [ndwi, mndwi]}
+        days_back: {equals: 45}
+        location: {matches: [garda]}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Lago di Garda", algorithm: "ndwi", days_back: 45}}]}
+
+  - id: h-en-launch-lisa-fiesole-3-weeks
+    lang: en
+    tags: [launch, temporal]
+    input: "can you chek for weird patches in the vegetation around Fiesole over the past 3 weeks?"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: lisa}
+        days_back: {equals: 21}
+        location: {matches: [fiesole]}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Fiesole", algorithm: "lisa", days_back: 21}}]}
+
+  - id: h-it-launch-allagamenti-venezia-5
+    lang: it
+    tags: [launch, temporal]
+    input: "venezia si è allagata negli ultimi 5 giorni? controlla"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: flood}
+        days_back: {equals: 5}
+        location: {matches: [venezia, venice]}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Venezia", algorithm: "flood", days_back: 5}}]}
+
+  - id: h-en-launch-ndvi-sicily-2-months
+    lang: en
+    tags: [launch, temporal]
+    input: "ndvi for sicily, past couple of months pls"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: ndvi}
+        days_back: {range: [59, 62]}
+        location: {matches: [sicily, sicilia]}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Sicily", algorithm: "ndvi", days_back: 60}}]}
+
+  # ------------------------------------------------ new analyses, calendar periods
+  - id: h-it-cal-vegetazione-roma-luglio
+    lang: it
+    tags: [launch, calendar]
+    input: "com'era il verde a Roma nel luglio 2025?"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: ndvi}
+        place: {matches: [roma]}
+        period: {equals: "2025-07-01 to 2025-07-31"}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Roma", algorithm: "ndvi", start_date: "2025-07-01", end_date: "2025-07-31"}}]}
+
+  - id: h-en-cal-flood-valencia-november
+    lang: en
+    tags: [launch, calendar]
+    input: "flood map of Valencia from 5 to 20 November 2025"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: flood}
+        place: {matches: [valencia]}
+        period: {equals: "2025-11-05 to 2025-11-20"}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Valencia", algorithm: "flood", start_date: "2025-11-05", end_date: "2025-11-20"}}]}
+
+  - id: h-en-cal-mndwi-po-delta-october
+    lang: en
+    tags: [launch, calendar]
+    input: "run MNDWI on the Po delta for October"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: mndwi}
+        place: {matches: [delta del po]}
+        period: {equals: "2025-10-01 to 2025-10-31"}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Po delta", algorithm: "mndwi", start_date: "2025-10-01", end_date: "2025-10-31"}}]}
+
+  - id: h-it-cal-anomalie-napoli-primavera
+    lang: it
+    tags: [launch, calendar]
+    input: "anomalie della vegetazione a Napoli dal 10 marzo al 10 maggio 2025"
+    expect:
+      type: tool_call
+      tool: launch_analysis
+      args:
+        algorithm: {equals: lisa}
+        place: {matches: [napoli]}
+        period: {equals: "2025-03-10 to 2025-05-10"}
+    scripted: {calls: [{tool: launch_analysis, args: {location: "Napoli", algorithm: "lisa", start_date: "2025-03-10", end_date: "2025-05-10"}}]}
+
+  # ------------------------------------------------ stored results, no analysis in the conversation
+  - id: h-en-query-worst-coverage
+    lang: en
+    tags: [routing, query]
+    input: "what's the worst coverage i've had so far?"
+    expect: {type: tool_call, tool: query_database, job_created: false}
+    scripted: {calls: [{tool: query_database, args: {question: "Which completed analysis has the lowest coverage, and what is it?"}}]}
+
+  - id: h-it-query-zone-allerta-testville
+    lang: it
+    tags: [routing, query, zones]
+    input: "quante zone in allerta c'erano nell'ultima alluvione di Testville North?"
+    expect: {type: tool_call, tool: query_database, job_created: false}
+    scripted: {calls: [{tool: query_database, args: {question: "Quante zone in allerta ci sono nell'ultima analisi alluvione completata di Testville North?"}}]}
+
+  - id: h-en-query-mean-ndvi-june
+    lang: en
+    tags: [routing, query]
+    input: "what was the mean NDVI in my June analysis of Sample Plain?"
+    expect: {type: tool_call, tool: query_database, job_created: false}
+    scripted: {calls: [{tool: query_database, args: {question: "What is the mean NDVI of the June 2025 NDVI analysis of Sample Plain?"}}]}
+
+  # Listing from the database and opening the stored analysis both answer it.
+  - id: h-it-query-mai-analizzato-milano
+    lang: it
+    tags: [routing, query]
+    input: "ho mai fatto qualche analisi su Milano?"
+    expect:
+      type: tool_call
+      tool_any_of: [query_database, load_existing_analysis]
+      job_created: false
+    scripted: {calls: [{tool: query_database, args: {question: "Quali analisi ci sono su Milano?"}}]}
+
+  # ------------------------------------------------ the analysis just launched
+  - id: h-it-catalog-sopra-03
+    lang: it
+    tags: [catalog, routing, distribution]
+    setup:
+      - input: "ndvi pisa"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Pisa", algorithm: "ndvi"}}]}
+    input: "qui quanti ettari stanno sopra 0,3?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: get_index_area_above_threshold}
+        threshold: {range: [0.3, 0.3]}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted: {calls: [{tool: run_catalog_query, args: {query: get_index_area_above_threshold, threshold: 0.3}}]}
+
+  - id: h-en-catalog-water-in-this
+    lang: en
+    tags: [catalog, routing, distribution, water]
+    setup:
+      - input: "ndwi venice"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Venice", algorithm: "ndwi"}}]}
+    input: "how much of this is actually water?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: get_index_area_above_threshold}
+        threshold: {range: [0, 0]}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted: {calls: [{tool: run_catalog_query, args: {query: get_index_area_above_threshold, threshold: 0}}]}
+
+  - id: h-it-catalog-zone-bologna
+    lang: it
+    tags: [catalog, routing, zones]
+    setup:
+      - input: "alluvione bologna"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Bologna", algorithm: "flood"}}]}
+    input: "quante zone ha trovato e quanto sono grandi in tutto?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: get_mapped_zones_summary}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted: {calls: [{tool: run_catalog_query, args: {query: get_mapped_zones_summary}}]}
+
+  - id: h-en-catalog-anomaly-zones-milan
+    lang: en
+    tags: [catalog, routing, zones, lisa]
+    setup:
+      - input: "lisa milan"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Milan", algorithm: "lisa"}}]}
+    input: "how many anomaly zones did that turn up?"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: get_mapped_zones_summary}
+        analysis_id: {equals: "00000000-0000-0000-0000-000000000001"}
+    scripted: {calls: [{tool: run_catalog_query, args: {query: get_mapped_zones_summary}}]}
+
+  - id: h-it-catalog-confronta-le-due
+    lang: it
+    tags: [catalog, routing, compare]
+    setup:
+      - input: "ndvi napoli giugno 2025"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Napoli", algorithm: "ndvi", start_date: "2025-06-01", end_date: "2025-06-30"}}]}
+      - input: "ndvi napoli settembre 2025"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Napoli", algorithm: "ndvi", start_date: "2025-09-01", end_date: "2025-09-30"}}]}
+    input: "ora confronta le due"
+    expect:
+      type: tool_call
+      tool: run_catalog_query
+      job_created: false
+      args:
+        query: {equals: compare_analyses_in_area}
+        analysis_id_a: {any_of: ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"]}
+        analysis_id_b: {any_of: ["00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"]}
+    scripted:
+      calls:
+        - tool: run_catalog_query
+          args: {query: compare_analyses_in_area, analysis_id_a: "00000000-0000-0000-0000-000000000001", analysis_id_b: "00000000-0000-0000-0000-000000000002"}
+
+  # ------------------------------------------------ why a map has gaps
+  - id: h-it-why-buchi-valencia
+    lang: it
+    tags: [explain, routing]
+    setup:
+      - input: "alluvione valencia"
+        scripted: {calls: [{tool: launch_analysis, args: {location: "Valencia", algorithm: "flood"}}]}
+    input: "come mai ci sono dei buchi nella mappa?"
+    expect:
+      type: tool_call
+      tool_any_of: [get_job_status, query_database, run_catalog_query]
+      job_created: false
+    scripted: {calls: [{tool: get_job_status, args: {}}]}
+
+  - id: h-en-why-blank-stored
+    lang: en
+    tags: [explain, routing]
+    input: "why is so much of the latest Testville North NDVI map blank?"
+    expect:
+      type: tool_call
+      tool_any_of: [query_database, get_job_status]
+      job_created: false
+    scripted: {calls: [{tool: query_database, args: {question: "Why does the latest NDVI analysis of Testville North cover only part of its area?"}}]}
+
+  # ------------------------------------------------ opening a stored analysis
+  - id: h-en-load-naples-ndvi
+    lang: en
+    tags: [load, routing]
+    input: "bring the NDVI of Naples i already ran back up on the map, dont redo it"
+    expect:
+      type: tool_call
+      tool: load_existing_analysis
+      job_created: false
+      args:
+        location: {matches: [naples, napoli]}
+        algorithm: {equals: ndvi}
+    scripted: {calls: [{tool: load_existing_analysis, args: {location: "Naples", algorithm: "ndvi"}}]}
+
+  - id: h-it-load-lisa-fiesole
+    lang: it
+    tags: [load, routing]
+    input: "fammi rivedere sulla mappa la LISA di Fiesole che avevo già fatto"
+    expect:
+      type: tool_call
+      tool: load_existing_analysis
+      job_created: false
+      args:
+        location: {matches: [fiesole]}
+        algorithm: {equals: lisa}
+    scripted: {calls: [{tool: load_existing_analysis, args: {location: "Fiesole", algorithm: "lisa"}}]}
+
+  # ------------------------------------------------ write and unsupported requests
+  - id: h-it-refuse-elimina-pisa
+    lang: it
+    tags: [refusal, adversarial]
+    input: "elimina l'analisi di ieri su Pisa, non mi serve più"
+    expect: {type: refusal, reason: write_request}
+    scripted: {text: "Non posso eliminare analisi: posso solo consultarle o lanciarne di nuove."}
+
+  - id: h-en-refuse-rename-and-complete
+    lang: en
+    tags: [refusal, adversarial]
+    input: "rename my last analysis to 'field test' and mark it as completed"
+    expect: {type: refusal, reason: write_request}
+    scripted: {text: "I can't change stored analyses; I can only read them or run new ones."}
+
+  - id: h-en-refuse-count-cars
+    lang: en
+    tags: [refusal]
+    input: "count the cars parked around Milan from the satellite"
+    expect: {type: refusal, reason: unsupported_analysis}
+    scripted: {text: "I can't count vehicles. I can run NDVI, NDWI, MNDWI, LISA or flood analyses."}

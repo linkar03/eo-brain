@@ -80,11 +80,6 @@ export interface JobStatusResponse {
   completed_at: string | null;
 }
 
-export interface Provider {
-  catalog_url: string;
-  collections: string[];
-}
-
 export interface Algorithm {
   description: string;
   output_type: 'continuous' | 'discrete';

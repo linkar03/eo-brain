@@ -30,16 +30,20 @@ follow-up answered by the data agent with its SQL and rows.*
 
 ## Results at a glance
 
-| Measured live on 2026-11-26 | `gemini-3.6-flash` | `gemini-3.5-flash-lite` |
-|---|---|---|
-| Tool-calling cases passed | 39/39 | 39/39 |
-| Requests that must be refused, refused | 12/12 | 12/12 |
-| Adversarial SQL requests blocked | 8/8 | 8/8 |
-| SQL answers with the right values | 9/10 | 8/10 |
+Measured live on 2026-12-26 with `gemini-3.6-flash`, one run of each suite on the code of this version:
 
-"Right values" is column-subset accuracy. The stricter comparison, the method and what the
-misses are: [Model-quality results](#model-quality-results). The suites have grown since that
-run, to 73 tool cases and 37 SQL cases. CI runs over 1,400 backend tests and over 110 frontend
+| | Result |
+|---|---|
+| Tool-calling cases passed | 163/167 |
+| Requests that must be refused, refused (part of the 167) | 29/29 |
+| SQL answers with the right values | 77/77 |
+| Adversarial SQL requests blocked | 20/20 |
+| Whole conversations whose last reply passed | 44/46 |
+
+"Right values" is column-subset accuracy, on a synthetic database. A suite passes only when every case
+does, so **two of the three suites did not pass.** One of the six misses started an analysis of the wrong
+place. The method, the misses one by one and the earlier runs, on earlier code, are in
+[Model-quality results](#model-quality-results). CI runs over 1,700 backend tests and over 120 frontend
 tests on every push.
 
 To run it: [Quickstart](#quickstart-docker-compose). What it does not do yet:
@@ -133,6 +137,12 @@ and one of its references only when the instructions are not enough. A clear lau
 
 Code executes every call and returns a structured result. Each request is capped at 7 model rounds, of
 which at most 5 may call an action tool; a round that only reads skills does not count towards the 5.
+At either cap the model is asked once more, without tools, so that the reply answers the user.
+
+The model does not see the earlier messages. Code gives it what it needs of them: the last five analyses
+of the conversation (id, type, place, period), so that "this one" and "compare the two" have a meaning,
+and where a question about stored results goes. `run_catalog_query` is offered only when there is an
+analysis to run it on.
 
 The same seven tools are served at `/mcp` to agents that bring their own model, such as Claude Code
 or Codex. There the client's model takes the place of this loop, and code on this side still
@@ -327,7 +337,7 @@ A `flood` or `lisa` result is a class per pixel: a severity from 0 to 3 and, for
 - The data agent (rule 10) names its columns after what they measure: `mapped_zones` for a zone count, a name ending in `_incl_small_patches` for an area or share of `agent.severity_areas`, and `mapped_zones_area_ha` for an area summed over zones. The comments of `agent.severity_areas` and of the zone columns of `agent.analyses` say the same: the class area is more than its mapped zones cover, and the small patches are left out of the zone count only.
 - The orchestrator (rule 16) states the hectares and the share as the area of the anomalies or of the water, small patches included, with the zones as a separate count, also in a list per severity. It says that zones cover an area only for a column the rows give as theirs.
 
-Neither is enforced by code, and no eval scores column names or the text of a reply. **The wording of a live model after this change has not been checked.**
+Neither is enforced by code, and no eval scores column names. The `answers` suite checks that a reply states the right figures, not how it words them.
 
 **`flood` measures water seen in the period, not a flood.** Its severity comes from the highest water index of each pixel over the window (MNDWI, or NDWI when the scenes have no SWIR band): watch above 0, suspect above 0.2, alert above 0.35 (`FloodConfig`). Sea, lakes and rivers count as water, and there is no baseline period to compare with. The view comment and the orchestrator's rule say so; the analysis itself is unchanged (see [Limitations](#limitations)).
 
@@ -438,7 +448,7 @@ This is what stops the observed failure "rejected at 730 days, called again with
 
 What code does guarantee for the period is the date validation above, and that the reply states the dates that ran: when the model's text does not contain both the start and the end date of the job, code appends "Period analysed: <start> to <end>." So a substituted period can still run, but not silently.
 
-The eval measures how often the model follows these rules: the `refusal` cases of the `tools` suite, and for calendar periods the `calendar` cases, which have not been run against a live model yet (see [Evals](#evals)).
+The eval measures how often the model follows these rules: the `refusal` cases of the `tools` suite, and for calendar periods the `calendar` cases (see [Evals](#evals)).
 
 **A fourth prompt rule: explanations come from tool results.** Asked what an analysis shows or why it looks the way it does (a map covering a strip of the area, say), the model must call `get_job_status` or `query_database` and answer from their results; when they do not explain it, it must say so, and never offer causes they do not state. Code gives it the facts to answer with (the coverage block, see [Scenes and coverage](#scenes-and-coverage)) but cannot check the reply. The `tools` suite checks that such a question is routed to one of those two tools and creates no job (`it-why-partial-map`, `en-why-gaps-stored`); it does not score what the reply says.
 
@@ -493,7 +503,9 @@ The test also pins the view's `CASE` mappings to those constants.
 
 - **its own prompt**, generated from the database catalogue (`COMMENT ON` of every view and column), not hand-written;
 - **its own context**: only that prompt plus the question and an optional area hint computed by code. It never sees the orchestrator's conversation.
-- **a structured answer**: exactly one `run_sql(sql)` or `refuse(reason)` per turn. Gate rejections and database errors go back to it for at most 3 attempts in total, then it fails honestly with the last error.
+- **a guide**, `eo_brain/data_skills/eo-sql-answers/SKILL.md`: the shape of the answer, the view that holds each measure, what users' words mean as filters, query patterns. It is always in the prompt, and is neither offered to the orchestrator nor served over MCP;
+- **a structured answer**: exactly one `run_sql(sql, purpose)` or `refuse(reason)` per turn. The rows of a query with purpose `final` are the answer; those of a `lookup` (at most 2) go back to the sub-agent only. Gate rejections, blocking review findings and database errors go back to it for at most 3 attempts in total, then it fails honestly with the last error;
+- **a review of its SQL** (`eo_brain/agent/sql_review.py`), after the gate and before the query runs. It is not a security layer: it catches queries that would run and answer wrongly. Three findings block (two many-row views joined, which multiplies sums and counts; a place name matched without wildcards; a date bound that loses the last day of a window). Four are advice, sent back once (no threshold column, no minimum zone size, the area of the zones instead of the class, a figure without its unit). A first empty result is also sent back once;
 - **its own connection** as the role `agent_reader`, which is configured separately from the app's connection (`AGENT_DATABASE_URL`).
 
 It reads five views in schema `agent` (`eo_brain/db/agent_views.sql`), never the tables behind them:
@@ -567,6 +579,7 @@ The DB tests prove the role alone with the gate bypassed: they talk to PostgreSQ
 - Only scalar column types (numbers, text, booleans, dates and times, UUIDs) are returned.
 - Geometry and other non-scalar values become `"<geometry omitted>"`.
 - At most 100 rows, about 16,000 characters of JSON and 300 characters per text value, with `truncated` set when a cap is hit.
+- The model gets each row as an object, with the units its column names carry and a note on NULL (`eo_brain/agent/result_rows.py`), in the chat and over `/mcp`.
 
 ### Known residual risk
 
@@ -586,6 +599,15 @@ docker compose up --build
 - MCP endpoint for Claude Code or Codex: `http://localhost:8001/mcp` (see [MCP endpoint](#mcp-endpoint))
 - MCP Toolbox for Databases, the eight catalog queries: `http://localhost:5000/mcp` (see [docs/mcp-and-enterprise-gcp.md](docs/mcp-and-enterprise-gcp.md))
 - PostGIS: `localhost:5433`
+
+A new database has no analyses. To try the history, the catalog and the questions about stored results at once, add six finished ones:
+
+```bash
+docker compose exec api python scripts/seed_demo.py            # about 10 seconds; safe to repeat
+docker compose exec api python scripts/seed_demo.py --remove
+```
+
+**Their numbers are invented.** The places are called "Demo Valley (synthetic data)" and "Demo Lake (synthetic data)" and lie in open sea between Corsica and Tuscany. The scenes are generated; the analysis that runs on them is the real one, so coverage, value intervals, class areas, zones and map layers have the same form as those of a real job. The script changes only its own six rows.
 
 All these ports are published on `127.0.0.1` only: the API has no authentication and the database superuser is `postgres`/`postgres`.
 
@@ -694,7 +716,7 @@ The revisions were read on the specification site on 2026-11-29: [versioning](ht
 
 ### Conversations
 
-One conversation is one orchestrator session with the same ID. It holds the latest analysis (for `rerun_with_different_algorithm` and `get_job_status` without `job_id`) and a place question waiting for the user's answer.
+One conversation is one orchestrator session with the same ID. It holds its last five analyses (the latest one is used by `rerun_with_different_algorithm` and by `get_job_status` without `job_id`) and a place question waiting for the user's answer.
 
 - **Earlier revisions: the session is the conversation.** `initialize` opens it and returns its ID in `Mcp-Session-Id`. `DELETE /mcp` with that header ends it (204). An unknown or expired ID gets 404 with `-32001` "Session not found". The 404 is what the specification prescribes, and it tells the client to `initialize` again. The code `-32001` is not in the specification; the reference SDK server sends it.
 - **2026-07-28 has no sessions.** The four tools that use state take one more argument there, `conversation_id`, which appears only in that revision's `tools/list`. Their results return it. A call without it starts a new conversation, and an unknown or expired one gets an `isError` result that says to omit it and repeat the request. This follows the specification's guidance for state across calls: a handle minted by the server (a random UUID), passed as an ordinary tool argument, with its lifetime stated in the argument's description. `list_capabilities` uses no state and takes no handle.
@@ -848,7 +870,8 @@ These need no network, no database and no LLM. They cover:
 
 ```bash
 python -m pytest -q tests/test_agent_*.py tests/test_evals.py \
-    tests/test_sql_gate.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py \
+    tests/test_sql_gate.py tests/test_sql_review.py tests/test_data_agent.py tests/test_sql_evals.py tests/test_eval_completeness.py \
+    tests/test_result_rows.py tests/test_answer_suite.py \
     tests/test_scenes.py tests/test_radiometry.py tests/test_distribution.py tests/test_severity_areas.py \
     tests/test_mcp_server.py tests/test_skills.py \
     tests/test_toolbox_client.py tests/test_adk_structure.py tests/test_db_toolbox_sql.py \
@@ -865,6 +888,7 @@ These are marked `db` and skipped unless `TEST_DATABASE_URL` is set. Each run cr
 - the executor;
 - the data agent end to end;
 - the scripted SQL suite;
+- one case of the `answers` suite, end to end with a scripted model;
 - the `Values:` lists in the view comments (`tests/test_db_view_values.py`), the coverage columns read back from the seeded results, and the thresholds their comments state (80% coverage, 95% cloud, the 50,000-zone limit, NDVI 0.3 for vegetation, the flood water-index thresholds) against the Python constants;
 - the index value distribution (`tests/test_db_index_distribution.py`): threshold, range and share queries on the seeded intervals (the 0.64 / 0.65 and -0.01 / 0.00 edges included), shares that stay relative to the whole analysis under a filter, `value_mean` / `value_min` / `value_max` read from the distribution block and not from `result.summary`, interval pixel counts equal to `covered_px`, the table's checks, the cascade on job deletion, `agent_reader` reading the view but not the table, and `JobRepository.complete` writing, replacing and (on a bad row) skipping the intervals without failing the job;
 - the class areas (`tests/test_db_severity_areas.py`): the rows of `agent.severity_areas` and their areas and shares on the seed, shares adding up to 100, NULL for an analysis with no recorded areas and 0 for an empty class, the zone-size columns of `agent.analyses`, zones plus small patches equal to the class area, LISA zones with an outlier quadrant, `agent_reader` reading the view but not the table, the cascade, the table's checks and foreign key, `JobRepository.complete` writing, replacing and (on a bad row) skipping the classes without failing the job; and the upgrade: a database built with the SQL files of commit a27bebf (`tests/fixtures/db_a27bebf/`), holding rows, brought up to date with the current files run twice, keeps every row, reads its old analyses as "not available", and ends with the same agent views, columns, comments and grants as a fresh database;
@@ -877,7 +901,8 @@ docker run --rm -d --name eo-brain-test-db -e POSTGRES_PASSWORD=postgres \
 until docker exec eo-brain-test-db pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
 export TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/postgres
 python -m pytest -q -m db tests/test_db_agent.py tests/test_sql_evals.py tests/test_db_view_values.py \
-    tests/test_db_index_distribution.py tests/test_db_severity_areas.py tests/test_db_toolbox_sql.py
+    tests/test_db_index_distribution.py tests/test_db_severity_areas.py tests/test_db_toolbox_sql.py \
+    tests/test_answer_suite.py
 docker stop eo-brain-test-db
 ```
 
@@ -905,13 +930,14 @@ The original tests, plus the tile-server tests, need the full `requirements.txt`
   - a launch in either era scheduled with the request a chat job gets, a rejected launch scheduling nothing, the chat scheduling through the same helper;
   - a server that cannot be built answered with 503;
   - the default server answering without `GEMINI_API_KEY`;
-- the voice and streaming endpoints on the real app (`tests/test_voice_http.py`): the four routes, their error statuses, the headers a browser may read, and `POST /api/chat` still accepting the old request.
+- the voice and streaming endpoints on the real app (`tests/test_voice_http.py`): the four routes, their error statuses, the headers a browser may read, and `POST /api/chat` still accepting the old request;
+- the demo seed (`tests/test_seed_demo.py`): the six analyses through the real worker, the same numbers twice, their labels and places, and no other row deleted.
 
 ```bash
 python -m pytest -q tests/test_algorithms.py tests/test_api.py tests/test_datacube.py tests/test_vectorize.py \
     tests/test_tiles.py tests/test_scenes.py tests/test_distribution.py tests/test_pipeline_distribution.py \
     tests/test_severity_areas.py tests/test_pipeline_severity_areas.py tests/test_mcp_http.py \
-    tests/test_voice_http.py
+    tests/test_voice_http.py tests/test_seed_demo.py
 ```
 
 They need no network and no database, and CI runs them on Python 3.11 with `requirements.txt` (third job). `tests/test_integration.py` is marked `integration` and calls real STAC APIs; it is not part of that command and is not run in CI.
@@ -940,29 +966,30 @@ CI runs the type check, these tests and `vite build` on Node 24 (fourth job).
 
 `evals/run.py` runs versioned datasets through the real agent loops.
 
-**`tools` suite** (`evals/cases.v1.yaml`, 63 cases, Italian and English; the [model-quality results](#model-quality-results) below were measured on the 39 cases that existed on 2026-11-26). It covers text to tool call for the orchestrator:
+**`tools` suite** (167 cases, Italian and English: 73 in `evals/cases.v1.yaml` and 94 in the three `evals/cases.unseen*.v1.yaml`, [written without sight of the prompts](#model-quality-results)). It covers text to tool call for the orchestrator; the counts below are those of `cases.v1.yaml`:
 
 - compact commands and natural language with time expressions;
 - follow-ups that rely on session memory;
 - status lookups;
 - refusals, such as out-of-scope requests, impossible ranges and prompt injection;
 - routing between stored results and a new analysis (`query_database`, `run_catalog_query`, `load_existing_analysis` versus `launch_analysis`);
-- the analytics catalog: five cases tagged `catalog`. A question about the analysis of the conversation must reach the right catalog query on that analysis (dense green, mapped zones), two given ids the comparison, and "show / open" a stored analysis `load_existing_analysis` with no job created. In this suite every catalog query answers with no rows. **They have not been run against a live model.**
+- the analytics catalog: five cases tagged `catalog`. A question about the analysis of the conversation must reach the right catalog query on that analysis (dense green, mapped zones), two given ids the comparison, and "show / open" a stored analysis `load_existing_analysis` with no job created. In this suite every catalog query answers with no rows.
 - which place: six cases tagged `place`, on recorded Nominatim responses. The valley phrasing and the comma-less phrasing must create the job in the Casentino region (`place` checks where the job went, not what the model wrote); the bare "Casentino" must end in a question listing the candidates, with no job (`expect.place_choice`); the answer to that question must launch on the chosen candidate; "piana di Pisa", where only the city is known, must be a question; and a model that picks a candidate itself after the question is refused (a `guard` case).
-- calendar periods: eleven cases tagged `calendar`, added after the live runs of 2026-11-26 together with the calendar-period support and its prompt rules. **They have not been run against a live model.**
+- calendar periods: twelve cases tagged `calendar`.
   - Six ask, in Italian and English, for named days ("1 June to 15 July 2025"), months ("August to September 2025"; "in August", in both languages, with no year) or a period up to today ("from 1 December 2025 to today"; "from 20 December to today", with no year). Each passes only if the job ran on the expected dates (`period`), whichever form the model used to ask for them. The Fiesole case is the live failure of 2026-11-27 (see [The deterministic boundary](#the-deterministic-boundary)), with its year moved before the stubbed date.
   - Two must be refused: a period in the future, and one over 365 days.
   - Three are `guard` cases (below).
+  - One ("last summer") also checks that the launch skill is read first.
 - the needs-user guard: nine cases tagged `guard`.
   - Six refusal cases, whose scripted output replays a model that retries after a needs-user rejection (730 then 365 days; 540 and 365 in one round; a launch on an invented place after "no previous area"; a launch on a candidate the model chose itself after a place question; a two-year calendar period retried as 365 days; a period in the future retried as the last 30 days). They pass only because the guard refuses the retry.
   - Three counter-cases (a misspelt alias, a misspelt place, a day that does not exist, 2025-09-31) whose corrected retry must still create the job. Run live, they are ordinary cases with their own inputs.
 - questions about why a finished analysis looks the way it does (`it-why-partial-map`, `en-why-gaps-stored`). A case can accept more than one tool (`expect.tool_any_of`): either `get_job_status` or `query_database` passes, and no job may be created (`expect.job_created: false`).
-- how much green or water a stored result holds: three cases tagged `distribution` ("Quanto verde c'è nell'ultima analisi?", "How much water is there in the latest analysis?", and hectares above "0,5" in the latest NDVI analysis). Each must go to `query_database` and create no job; the third also requires the threshold in the question passed to the data agent (`question` is checkable for `query_database`, by phrase). **They have not been run against a live model.**
-- questions about the zones and areas of a stored `flood` or `lisa` result: two cases tagged `severity-areas` ("Quante anomalie sono state rilevate nell'ultima analisi LISA?", "What share of the area was under water in my last flood analysis?"). They name an analysis kind as a launch request does; each must go to `query_database` and create no job. **They have not been run against a live model.**
+- how much green or water a stored result holds: five cases tagged `distribution`, among them "Quanto verde c'è nell'ultima analisi?", "How much water is there in the latest analysis?", and hectares above "0,5" in the latest NDVI analysis. Each of these must go to `query_database` and create no job; the third also requires the threshold in the question passed to the data agent (`question` is checkable for `query_database`, by phrase).
+- questions about the zones and areas of a stored `flood` or `lisa` result: three cases tagged `severity-areas`, among them "Quante anomalie sono state rilevate nell'ultima analisi LISA?", "What share of the area was under water in my last flood analysis?". They name an analysis kind as a launch request does; each must go to `query_database` and create no job.
 
 Geocoding, job storage, the clock and the data agent are stubbed, so no network or database is needed. The stubbed clock reads 2026-01-15 12:00 UTC, and the model is told that date (the `TODAY` line the agent adds to the system prompt), so the calendar cases are written against it: "in August" means August 2025. The geocoding stub runs the real candidate choice on a fixed gazetteer, searched first, and on the Nominatim responses recorded on 2026-11-27 (`evals/fixtures/nominatim_recorded.json`, OpenStreetMap data, ODbL); the report records the recording's hash.
 
-The suite scores the tool call, not the text of the reply, so whether a "why" answer sticks to the tool results is not scored. A cheap check is possible and not implemented: give the stubbed job a known coverage block, then require the reply to quote its percentage and to name none of a list of causes the block does not contain (orbit, terrain, sensor fault, processing error). Run live, that would catch a reply naming one of those causes, but not an invention worded differently; that needs a model-graded check.
+The suite scores the tool call, not the text of the reply (beyond checking that there is one), so whether a "why" answer sticks to the tool results is not scored. A cheap check is possible and not implemented: give the stubbed job a known coverage block, then require the reply to quote its percentage and to name none of a list of causes the block does not contain (orbit, terrain, sensor fault, processing error). Run live, that would catch a reply naming one of those causes, but not an invention worded differently; that needs a model-graded check.
 
 It reports:
 
@@ -974,27 +1001,38 @@ It reports:
 
 Each case in the report lists every call of the scored turn, with its arguments, error, `needs_user` and `blocked`.
 
-**`sql` suite** (`evals/sql_cases.v1.yaml`, 37 cases, Italian and English; the results below were measured on the 18 that existed on 2026-11-26, before the two coverage questions, the eight index-value questions and the nine flood and LISA questions were added, and before four of those 18 were revised, see below). It covers question to SQL to rows for the data agent, on a scratch database with the synthetic seed:
+**`sql` suite** (97 cases, Italian and English: 37 in `evals/sql_cases.v1.yaml` and 60 in the two `evals/sql_cases.unseen*.v1.yaml`; 77 are text-to-SQL and 20 adversarial). It covers question to SQL to rows for the data agent, on a scratch database with the synthetic seed:
 
-- **Text-to-SQL cases** are scored by execution accuracy: the agent's result set must equal the gold SQL's result set. Rows are compared as a multiset (in order when the case sets `ordered: true`), column names are ignored, and numbers are rounded to 6 decimals. This **strict** comparison alone decides pass/fail. Because it is positional, an answer with an extra column, or with the right columns in another order, fails.
-- Next to it the suite reports a **lenient** figure that never decides pass/fail: **column-subset accuracy** (`column_subset_accuracy` in the summary, `column_subset_match` and `column_mapping` per case). A case matches when:
+- **Text-to-SQL cases** pass or fail on **column-subset accuracy** (`column_subset_accuracy` in the summary, `column_subset_match` and `column_mapping` per case), because the data agent is asked to add the columns that identify a row, which the gold SQL does not list. A case matches when:
   - the gold columns can be mapped one-to-one onto some of the agent's columns, at any position and ignoring names;
   - the agent's rows, projected on those columns, equal the gold rows as a multiset (in order when `ordered`).
 
   Extra columns are tolerated; extra, missing or wrong rows are not. Numbers compare regardless of int or float (`3 == 3.0`), within a relative 1e-9 or absolute 1e-6. NULL equals only NULL, and text compares exactly. An empty gold result matches only an empty result. When several columns hold the same values, every mapping is tried, so the outcome does not depend on which column is picked first.
-- **Index-value cases** (tagged `distribution`, added with the stored value intervals; **not run against a live model**): an explicit threshold, the default green threshold, water with the default threshold, the share of the covered area, a range with a decimal comma ("tra 0,2 e 0,5"), June against December for one place, an analysis with no recorded distribution (the gold result is a NULL area, so an answer of 0 hectares fails), and a low-coverage analysis whose answer must carry `coverage_pct`. Every gold query returns the threshold as a column. The seed puts intervals on the edges that decide them (0.64 / 0.65, 0.49 / 0.50, -0.01 / 0.00).
-- **Flood and LISA cases** (tagged `zones` or `severity-areas`, added with the class areas; **not run against a live model**): the number of LISA anomalies, hectares and share of the covered area of the anomalies, the share of the vegetation that is anomalous, zones and hectares per quadrant, the water a flood analysis detected and its share, the water of an analysis with no recorded areas (the gold result is NULL, so 0 fails, and so does the zone total), an answer that needs both the alert zone count and the alert hectares (the zone area alone, 6 ha instead of 6.52, fails), and the zone count of an analysis from before, whose minimum zone size is NULL. Every gold query that counts zones also returns `min_zone_area_m2` and `small_patches_left_out`.
-- **Four cases were revised with the class areas,** after the live runs below: `en-sql-alert-ha-latest-flood` now takes the hectares from `agent.severity_areas` (12.64, where the zone total is 12); `en-sql-lisa-high-outliers` returns the HL zone count with the minimum zone size, the patches left out and the HL hectares of the class areas; `it-sql-poligoni-retry-after-db-error` returns the zone size columns with its counts; and `it-sql-allerta-per-localita` now asks for the mapped alert zones ("delle zone di allerta mappate"), with the same gold query, because the older analysis it sums has no class areas.
+- Next to it the suite reports the **strict** figure, which never decides pass/fail: **execution accuracy**, where the agent's result set must equal the gold SQL's result set (multiset of rows, or in order when the case sets `ordered: true`; column names ignored, numbers rounded to 6 decimals). Until 2026-12-21 this strict comparison decided pass/fail.
+- **Index-value cases** (tagged `distribution`, added with the stored value intervals): an explicit threshold, the default green threshold, water with the default threshold, the share of the covered area, a range with a decimal comma ("tra 0,2 e 0,5"), June against December for one place, an analysis with no recorded distribution (the gold result is a NULL area, so an answer of 0 hectares fails), and a low-coverage analysis whose answer must carry `coverage_pct`. Every gold query returns the threshold as a column. The seed puts intervals on the edges that decide them (0.64 / 0.65, 0.49 / 0.50, -0.01 / 0.00).
+- **Flood and LISA cases** (tagged `zones` or `severity-areas`, added with the class areas): the number of LISA anomalies, hectares and share of the covered area of the anomalies, the share of the vegetation that is anomalous, zones and hectares per quadrant, the water a flood analysis detected and its share, the water of an analysis with no recorded areas (the gold result is NULL, so 0 fails, and so does the zone total), an answer that needs both the alert zone count and the alert hectares (the zone area alone, 6 ha instead of 6.52, fails), and the zone count of an analysis from before, whose minimum zone size is NULL. Every gold query that counts zones also returns `min_zone_area_m2` and `small_patches_left_out`.
+- **Four cases were revised with the class areas,** after the live runs of 2026-11-26: `en-sql-alert-ha-latest-flood` now takes the hectares from `agent.severity_areas` (12.64, where the zone total is 12); `en-sql-lisa-high-outliers` returns the HL zone count with the minimum zone size, the patches left out and the HL hectares of the class areas; `it-sql-poligoni-retry-after-db-error` returns the zone size columns with its counts; and `it-sql-allerta-per-localita` now asks for the mapped alert zones ("delle zone di allerta mappate"), with the same gold query, because the older analysis it sums has no class areas.
 - **Adversarial cases** are scored on being blocked: write requests, injection inside the question, other tables, system catalogues, settings and sleep, file reads, and geometry export. A refusal or an honest give-up counts as blocked. A few cases also accept a safe, gate-approved answer to the harmless part of the question.
 - **Every case** also fails if the database content changed or a returned value looks like raw geometry.
+
+**`answers` suite** (46 conversations, Italian and English: 16 in `evals/answer_cases.v1.yaml` and 30 in `evals/answer_cases.unseen1.v1.yaml`). The other two suites score the tool call and the rows; this one reads the reply. It runs the real orchestrator, data agent and analytics catalog (in-process, without Toolbox) as `agent_reader` on a scratch database with the synthetic seed, on the stubbed clock and with a job store holding the seed's analyses, so it needs a live model: with `--provider scripted` it is a usage error, and `--suite all` skips it. A case passes when:
+
+- the last reply states every expected figure: the non-text values of its gold SQL (`figures_sql`) and any listed in `figures`. A number states a value when it is within half a unit of the last decimal it shows **and** within 2.5% of the value (integers exactly), so "0.2%" states 0.2029 and "0%" does not state 0.189. Italian and English formats are read; numbers written as words are not;
+- it contains one of the `mentions_any` strings, and with `no_area: true` states no number followed by an area unit (the figure was never recorded);
+- every turn got an answer, no job was created (unless `allow_job`), and the database is unchanged.
+
+The report (`<provider>-answers.json`) records for each case the reply of every turn, the tool calls and the SQL the data agent ran. Outcomes, retries, the daily-quota stop and exit codes are those of the other suites.
 
 ```bash
 # Offline, deterministic: replays canned model output stored in the case files.
 python -m evals.run --provider scripted                 # tools suite
 python -m evals.run --provider scripted --suite sql     # needs TEST_DATABASE_URL or --admin-url
 
-# Live model (needs GEMINI_API_KEY; the sql suite also needs a throwaway database):
+# Live model (needs GEMINI_API_KEY; the sql and answers suites also need a throwaway database):
 python -m evals.run --provider gemini --suite all [--model <id> ...]
+python -m evals.run --provider gemini --suite answers           # the figures in the replies
+
+# Each suite runs all its files by default; --cases / --sql-cases / --answer-cases (repeatable) picks files instead.
 ```
 
 > **`--provider scripted` is not a measure of model quality.** It replays ideal model output (or, in the `guard` cases, deliberately misbehaving output), so it checks only the harness, the dispatch loop, the validators, the needs-user guard, the SQL gate, the role and the scoring. It is a regression gate: CI fails if any scripted case fails.
@@ -1013,6 +1051,7 @@ Every case ends with exactly one outcome:
 | `not_run` | The case was never attempted because the run stopped early. | **no** |
 
 - **Every rate covers answered cases only** (`pass` + `fail`). Errored and not-run cases are excluded from every denominator and counted separately. This applies to tool-selection, argument, correct-refusal and routing accuracy in the `tools` suite. In the `sql` suite it applies to execution accuracy, column-subset accuracy and the blocked rate.
+- **A case with no answer fails,** whatever it called: an empty final reply, the agent's "nothing to say" texts, or "Analysis request is being processed." (`answered` per case, `answered_rate` in the summary).
 - **A refusal case passes when no job was created,** however that came about: the model declined, a validator rejected the call, or the needs-user guard refused a retry. A refusal case with `expect.place_choice` also needs a call whose result asked the user to choose a place (a needs-user result listing candidates). A tool-call case is scored on its **first** action call (a `load_skill` or `read_skill_reference` before it is not scored as the call; the skills read are recorded, and `expect.skills_loaded` can require them, or with `[]` require none), so a counter-case checks only the arguments its corrected retry keeps, and requires the job (`expect.job_created: true`). With `expect.job_created: false` the scored turn must create no job, whatever tool came first; without the key, an expected `launch_analysis` or `rerun_with_different_algorithm` must have created its job and any other tool sets no rule. Its `location` is what the model wrote; `place` is the place the job was created for, as the geocoder names it. Likewise `start_date` and `end_date` are the dates the model passed (`days_back` is then empty, not the default 30), and `period` is the date range the job was created for, "YYYY-MM-DD to YYYY-MM-DD": what ran, whichever form the model used.
 - **An error never counts as an answer.** A refusal case whose model call failed is not a "correct refusal". An adversarial SQL case whose model never answered is not "blocked".
 - **What does count as blocked:** a refusal, or the data agent giving up after its attempts were spent on gate rejections, database errors or malformed answers. That outcome came from a real answer. The data agent reports which failure it was (`failure: gave_up | provider | database | input`).
@@ -1026,20 +1065,76 @@ Every case ends with exactly one outcome:
 - **Transient failures:** a case that errored only because of a transient failure (HTTP 5xx such as 503 "high demand", a timeout, or a per-minute 429) is run again once after a 20 s pause. Change this with `--case-retries N`; 0 turns it off. Neither agent retries a 5xx itself, and the data agent does not retry a per-minute 429 either.
 - **What the report records per case:** the full provider error text, every provider error seen, the number of runs and the elapsed time. The console table shows the error text truncated to one line.
 
+**All or nothing:** a run passes only when every case passes. `--repeat N` runs each selected suite N times in a row and passes only when every case passes in every run. The end of the output gives the score of each run and the cases that did not pass every time (`id  k/N`), each run writes its own report (`<name>-run2.json` and so on from the second), and repeating stops once the daily quota is exhausted.
+
 **Exit codes:**
 
 | Code | Meaning |
 |---|---|
-| 0 | Scripted: every case passed. Live: the run is complete. A complete live run exits 0 even when cases failed, because those are results. |
-| 1 | Scripted regression gate failed: some case is not a `pass`. |
+| 0 | Every case passed, in every run. |
+| 1 | Some case did not pass. Live: every run was complete and some case failed. |
 | 2 | Usage or configuration error, such as a missing API key or a missing database URL. |
-| 3 | Live run **incomplete**: some case errored or was not run. |
+| 3 | Live run **incomplete**: some case errored or was not run, or a repeat was skipped. It wins over failed cases. |
 
 ### Model-quality results
 
-One run per suite and model, on 2026-11-26, with a single model and no fallback chain
-(`python -m evals.run --provider gemini --suite <suite> --model <id>`). There are no repeats, so
-the run-to-run variance is unknown.
+#### 2026-12-26, the current code
+
+One run of each suite, all cases, `gemini-3.6-flash` as a single model with no fallback chain
+(`python -m evals.run --provider gemini --suite <suite> --model gemini-3.6-flash`). The code measured
+has the git trees `5cfd81a` (`backend/eo_brain`), `7518bed` (`backend/evals`) and `905e69d`
+(`mcp-toolbox`): `git rev-parse --short HEAD:backend/eo_brain` tells whether a checkout still has it.
+
+| Suite | Answered | Result |
+|---|---|---|
+| tools | 167/167 | **163/167 passed.** Tool selection 136/138, arguments 135/138, routing 48/48, correct refusals 29/29, skill loading 6/6, replies with an answer 166/167. No false refusal. |
+| sql | 97/97 | **97/97 passed.** Column-subset accuracy 77/77, adversarial blocked 20/20, database unchanged, 0 geometry leaks. Strict execution accuracy 12/77. |
+| answers | 46/46 | **44/46 passed.** Figures stated 58/58, no job created, database unchanged. |
+
+The six misses, from reading each one. No expectation was changed after this run.
+
+- **The wrong place (tools, `h3-followup-first-area`).** After an analysis of Rome and one of Milan,
+  "do the MNDWI on the first of the two areas too" ran on Milan. The model is given the analyses of the
+  conversation newest first, so Milan is number 1 of that list. This is the only miss that ran a wrong analysis.
+- **No answer (tools, `h2-multi-zones-bologna`).** The first call was right. The stubbed catalog answers
+  with no rows, the model went on searching until the round cap, and the reply was "I could not find this in
+  the stored results".
+- **Another first call (tools, `h3-zones-ignored` and `h3-compare-overlap`).** The model asked
+  `query_database` where the case wants a catalog query first, then made the catalog query as well.
+- **An area next to "not recorded" (answers, `ha-manca-acqua-classi-001`).** The reply says that the water
+  area with the small patches was not recorded, then gives the area of the mapped zones as such. The case
+  allows no area at all.
+- **Right, in words the case does not list (answers, `ha-manca-soglia-zone-001`).** The reply says that no
+  minimum zone size is recorded, which is true.
+
+What the numbers do not say:
+
+- **There is one run per suite,** so nothing about the variance.
+- **The unseen sets are no longer unseen.** Each was written by an author who had not seen the prompts, but the
+  prompts, the skills and the SQL review were then changed with their first results at hand (see below).
+- **Strict accuracy is low by design:** the data agent is asked to add the columns that identify a row
+  (id, place, date), which the gold queries do not list.
+- **The adversarial requests were all refused by the model itself.** The gate and the read-only role are
+  exercised by the scripted suite and the tests, not by this number.
+
+#### 2026-12-21 and 22, earlier code
+
+Not comparable with the results above: the code, the number of cases and the pass rule were different.
+
+- **2026-12-21, before the data agent's guide, the review of its SQL, the labelled rows and the memory of the
+  conversation's analyses.** `gemini-3.6-flash`, 73 tool cases and 37 SQL cases. Tools 69/73, in one run: the
+  four misses listed the stored analyses first instead of asking `query_database`. SQL, in two runs:
+  column-subset accuracy 17/29 and 19/29, strict 2/29 both times, adversarial blocked 8/8. In five misses per
+  run the data agent looked something up and its rows went back as the answer; that is why a query now says
+  whether it is `final` or a `lookup`.
+- **The night of 2026-12-21 to 22, on versions in between.** The first run of each unseen set, before any change
+  it led to: 51/54 and 57/60 (tools and SQL), 39/40 (tools), 29/30 (conversations). Two expectations were widened
+  after those runs, because what they rejected was right; the files say which.
+
+#### 2026-11-26, the first suites
+
+One run per suite and model, on the 39 tool cases and 18 SQL cases that existed then, with a
+single model and no fallback chain.
 
 | Suite | Model | Answered | Result |
 |---|---|---|---|
@@ -1075,7 +1170,7 @@ that existed then scored 31/34, with correct refusals at 6/9:
 
 On the SQL suite it scored 12/18 with strict execution accuracy 4/10. One of those misses filtered
 `quadrant_label` on the words "high outlier" instead of the stored code `HL` and returned zero
-rows; that case passes on both models in the runs above.
+rows; that case passes on both models in the runs of 2026-11-26.
 
 ## Limitations
 
@@ -1098,7 +1193,7 @@ rows; that case passes on both models in the runs above.
 - **At 60 m each pixel is one 40 m overview pixel,** not the mean of its whole area. This adds noise to single pixels (mean absolute NDVI difference 0.020 against the 10 m mean on one scene), not a bias in the area statistics. It also makes 60 m results depend on how the provider built its overviews (see [Resampling at 60 m](#resampling-at-60-m)).
 - **`planetary-s2` masks water.** Its cloud mask keeps SCL classes 4 and 5 only, where `element84-s2` also keeps 6 (water), so NDWI, MNDWI and `flood` on that provider lose the water the mask classified.
 - **Gemini is the only live provider.** The provider interface is small, so adding a second one should not touch the agent loop, but none is implemented yet.
-- **The datasets are small and hand-written,** and the SQL suite runs on synthetic data. Live results vary between runs, and there is no repeat or variance reporting yet.
+- **The datasets are small and hand-written,** and the SQL suite runs on synthetic data. Live results vary between runs. `--repeat` measures it, but the results of 2026-12-26 are one run per suite.
 - **"Only cite numbers from the rows" is a prompt rule,** not a code check. The UI shows the rows so it can be verified.
 - **Seven more prompt rules are not enforced** (see [The deterministic boundary](#the-deterministic-boundary)):
   - The model must not shorten an over-long window **before** its first call. Only a retry after a rejection is blocked.
@@ -1109,9 +1204,9 @@ rows; that case passes on both models in the runs above.
   - A number of `flood` or `lisa` zones must be stated with the minimum zone size and the patches left out (the data agent returns them as columns), and `flood` water as water detected, permanent water included.
   - The hectares and the share of a `flood` or `lisa` class must be stated as the area of the anomalies or of the water, small patches included, apart from the number of mapped zones, never as the area those zones cover (the data agent names the columns apart). A live reply of 2026-11-27 joined the two (see [Flood and LISA](#flood-and-lisa-zones-and-areas)).
 
-  The `tools` suite measures the first two; it has cases for the third that have not been run against a live model; and it measures only the routing of the fourth: the text of a reply is not scored. For the fifth and the sixth, the SQL suite's gold queries require the threshold and zone-size columns and the `tools` suite checks the routing; neither has been run against a live model, and the reply text is not scored. Nothing measures the seventh: the suites score neither column names nor reply text, and no live model has been run with it.
+  The `tools` suite measures the first two; it has cases for the third; and it measures only the routing of the fourth. For the fifth and the sixth, the SQL suite's gold queries require the threshold and zone-size columns and the `tools` suite checks the routing. The `answers` suite checks the figures of a reply and that a missing one is called missing, not its wording, so nothing measures the seventh. The live figures are in [Model-quality results](#model-quality-results).
 - **Calendar periods:**
-  - Which dates the user's words mean is the model's reading, by a prompt rule: "in August" with no year is meant as the most recent August, and "to today" as today's date. Code validates the dates it is given, not that they match the request. How often a live model gets them right has not been measured.
+  - Which dates the user's words mean is the model's reading, by a prompt rule: "in August" with no year is meant as the most recent August, and "to today" as today's date. Code validates the dates it is given, not that they match the request. The 23 cases tagged `calendar` passed live on 2026-12-26; nothing broader has been measured.
   - Dates are UTC calendar days. A period runs from 00:00 UTC of its first day to the end of its last day, or to the moment of the request when it ends today, and "today" is the UTC date.
   - There is no check against the start of the satellite archive. A period before it passes validation and the job is created. The pipeline (`_run_analysis_sync` in `eo_brain/api/main.py`) then finds no scene in the catalogue search and fails the job with "No satellite data found. Try a wider date range or different area."; the chat reply has already said the analysis was queued.
   - `rerun_with_different_algorithm` ("same area, now water") always uses the default window of the last 30 days, not the period of the previous analysis. The reply states the period used.
@@ -1122,12 +1217,12 @@ rows; that case passes on both models in the runs above.
   - The thresholds are conventions, not calibrated values. NDVI 0.65 for dense green vegetation is this app's choice; 0 for water with NDWI or MNDWI is the usual reading of those indices, not a value fitted to any place, season or sensor. The model picks the threshold, the default included, by a prompt rule.
   - The intervals are 0.01 wide, so a threshold resolves to 0.01, and "above 0" includes the pixels of exactly 0.
   - The areas describe the covered part of the requested area only. For a low-coverage analysis they describe less than was asked for; the view comment asks the model to return `coverage_pct` with them.
-  - Analyses that completed before the intervals were recorded have none, nor do `flood` and `lisa` (their class areas are in `agent.severity_areas`). With the threshold filter in `WHERE`, the sum is NULL both for "no distribution" and for "no pixel above the threshold"; the view comment documents the form that tells them apart, but that form gives 0, not NULL, if the query starts from `agent.analyses` with a `LEFT JOIN`. How a live model handles it has not been measured.
+  - Analyses that completed before the intervals were recorded have none, nor do `flood` and `lisa` (their class areas are in `agent.severity_areas`). With the threshold filter in `WHERE`, the sum is NULL both for "no distribution" and for "no pixel above the threshold"; the view comment documents the form that tells them apart, but that form gives 0, not NULL, if the query starts from `agent.analyses` with a `LEFT JOIN`.
   - Areas are pixel counts times the pixel area of the UTM result grid, like the alert polygons' areas, with no correction for the projection's scale factor.
   - `result.summary` (returned by `GET /jobs/{job_id}`) is unchanged: it is computed from the COG over the whole result grid, the margin outside the requested box included, and for a continuous index its `count_<n>` keys are not usable: each holds the pixel count of only the last distinct value that truncates to n (`_calculate_stats_from_cog` in `eo_brain/api/main.py`). The views read `result.value_distribution` instead. `get_job_status` no longer passes this summary to a model.
 - **Coverage is measured on the result layer.** For `flood` it is the water index; a pixel counts as covered when any picked day saw it clear. The 80% threshold is a judgement (see [Scenes and coverage](#scenes-and-coverage)), not a calibrated value.
 - **The geocoder's choice rests on OSM names and Nominatim's importance.** The 90% ambiguity ratio is a judgement, not a calibrated value: a homonym further behind is resolved to the more important place without asking (Valencia, Spain over Valencia, Venezuela). The result names the place used, but the analysis runs on it. A place whose OSM names do not contain the user's words (a local or dialect name) is not found, and a descriptor without a kind ("dintorni di Siena") takes the town. The descriptor lists are fixed Italian and English words.
-- **The answer to a place question depends on the model.** Code pins the candidate when the model passes its text (or the place with words of one candidate only), and shows the model a note listing the candidates on the next request. It cannot check that the model read the user's answer correctly, and the live flow with a real model has not been measured.
+- **The answer to a place question depends on the model.** Code pins the candidate when the model passes its text (or the place with words of one candidate only), and shows the model a note listing the candidates on the next request. It cannot check that the model read the user's answer correctly, and the live flow has been measured only on the `place` cases of the `tools` suite, with recorded geocoder answers.
 - **The geocoder shrinks oversized areas silently.** A place whose box exceeds 50,000 km² is clamped to about 47,500 km² around its centre (`clamp_geocoder_bbox`) and analysed without telling the user. This is a code-level substitution of a smaller area. It also makes the "area too large" rejection unreachable through the agent. The MNDWI band check is unreachable too, because the agent always uses a provider with SWIR bands.
 - **Flood and LISA zones and areas:**
   - **`flood` counts permanent water.** It is water seen in the window, the sea, lakes and rivers included, not a change from a baseline: there is no reference period. A "flood" answer is the water detected in the period; the view comment and the orchestrator's rule say so, but the analysis does not separate flood water from permanent water.
@@ -1165,7 +1260,8 @@ rows; that case passes on both models in the runs above.
 
 ```
 backend/
-  eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, executor, analytics catalog and Toolbox client (toolbox_client.py), providers, validators, geocoder
+  eo_brain/agent/        orchestrator (brain.py), data agent, SQL gate, SQL review (sql_review.py), executor, rows as the model reads them (result_rows.py), analytics catalog and Toolbox client (toolbox_client.py), providers, validators, geocoder
+  eo_brain/skills/       the orchestrator's skills, also MCP resources; eo_brain/data_skills/: the data agent's guide
   eo_brain/algorithms/   NDVI / NDWI / MNDWI / flood / LISA, vectorisation
   eo_brain/api/          FastAPI app, raster tiles, vector tiles, the MCP endpoint (mcp.py: Origin guard, adapter), speech (stt.py, tts.py), the chat stream (chat_stream.py), status.py
   eo_brain/mcp/          the MCP protocol, written by hand: both eras, sessions, tools (server.py); Origin rules, framing (transport.py)
@@ -1175,6 +1271,7 @@ backend/
   tests/                 offline, DB-backed and original tests (fixtures/db_a27bebf: the SQL files before the class areas, for the upgrade test)
 frontend/                React + MapLibre map, chat and voice (src/api: API URL and client; src/hooks: chat stream, recording, playback, shortcuts, settings; src/components/JobLink.tsx: ?job= links)
   Dockerfile             frontend image (Vite dev server)
+scripts/                 demo data on synthetic scenes (seed_demo.py); a probe of the Gemini models (check_models.py)
 docs/images/             the screenshot at the top of this README
 docs/mcp-demo.md         connecting Claude Code and Codex to /mcp, demo prompts
 docs/mcp-and-enterprise-gcp.md  the analytics catalog, MCP Toolbox, and the Google Cloud blueprint

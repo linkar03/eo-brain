@@ -30,6 +30,9 @@ from typing import Dict, List, Optional, Tuple
 import yaml
 
 SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
+# The data agent's own skills. A separate root on purpose: they are neither
+# offered to the orchestrator nor served over MCP.
+DATA_SKILLS_DIR = Path(__file__).resolve().parents[1] / "data_skills"
 SKILL_FILE = "SKILL.md"
 REFERENCES_DIR = "references"
 KEY_RULES_HEADING = "## Key rules"
@@ -238,3 +241,14 @@ def default_registry() -> SkillRegistry:
     if _default is None:
         _default = SkillRegistry()
     return _default
+
+
+_data: Optional[SkillRegistry] = None
+
+
+def data_skill_registry() -> SkillRegistry:
+    """The registry of the data agent's skills, built once."""
+    global _data
+    if _data is None:
+        _data = SkillRegistry(DATA_SKILLS_DIR)
+    return _data

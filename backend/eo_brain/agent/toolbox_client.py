@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import yaml
 
+from eo_brain.agent.result_rows import rows_for_model
 from eo_brain.agent.sql_exec import DEFAULT_MAX_PAYLOAD_CHARS, DEFAULT_MAX_ROWS, MAX_TEXT_VALUE_CHARS
 
 logger = logging.getLogger(__name__)
@@ -469,11 +470,13 @@ class CatalogResult:
         """What the model sees: one object per row, so every value is next to its column name."""
         out: Dict[str, Any] = {
             "status": "ok", "query": self.query, "params": dict(self.params), "source": self.source,
-            "rows": [dict(zip(self.columns, row)) for row in self.rows],
+            **rows_for_model(self.columns, self.rows),
             "row_count": self.row_count, "truncated": self.truncated,
         }
         if not self.rows:
-            out["note"] = "No rows: no stored analysis matches these values."
+            out["note"] = (
+                "No rows: nothing is stored for these values, and another query will not find it. Tell the user."
+            )
         if self.omitted_columns:
             out["omitted_columns"] = list(self.omitted_columns)
         return out

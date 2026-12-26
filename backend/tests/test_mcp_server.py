@@ -448,7 +448,7 @@ def test_query_database_goes_through_the_data_agent_and_its_gate():
     h = Harness(data_agent=agent)
     result, data = tool_result(h.modern_call("query_database", question="quanti ettari in allerta?"))
     assert result["isError"] is False and data["status"] == "ok"
-    assert data["rows"] == [["alert", 12.0]] and data["sql"] == GOOD_SQL and "conversation_id" in data
+    assert data["rows"] == [{"severity_label": "alert", "total_area_ha": 12.0}] and data["sql"] == GOOD_SQL and "conversation_id" in data
     result, data = tool_result(h.modern_call("query_database", question="che tempo fa?"))
     assert result["isError"] is True and data["status"] == "refused"
     assert h.repo.all() == []

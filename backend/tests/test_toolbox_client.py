@@ -236,6 +236,12 @@ def test_parameter_types_and_ranges():
         "algorithm", "location_pattern", "status", "limit_rows"]
 
 
+def test_limit_rows_is_described_as_the_number_the_user_asks_for():
+    spec = next(t for t in TOOL_SPECS if t.name == "run_catalog_query")
+    described = spec.parameters["properties"]["limit_rows"]["description"]
+    assert described == 'How many rows the user asks for, 1 to 100: 1 for "the largest", 3 for "the top three".'
+
+
 def test_the_chat_tool_spec_matches_the_catalog():
     spec = next(t for t in TOOL_SPECS if t.name == "run_catalog_query")
     props = spec.parameters["properties"]
@@ -534,7 +540,9 @@ def test_responses_for_the_model_and_for_the_api():
         "params": {"analysis_id": ID4}, "source": "mcp_toolbox"}
     empty = tc.CatalogResult(query="q", params={}, source="data_agent_sql", sql="", columns=[], rows=[],
                              row_count=0, truncated=False)
-    assert empty.to_tool_response()["note"].startswith("No rows")
+    assert empty.to_tool_response()["note"] == (
+        "No rows: nothing is stored for these values, and another query will not find it. Tell the user.")
+    assert "note" not in empty.to_api_payload()
 
 
 # -- Configuration from the environment --

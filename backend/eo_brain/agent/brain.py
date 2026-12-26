@@ -119,7 +119,20 @@ _PROVIDER_NAME = "element84-s2"
 # of the latest jobs are searched for a place name.
 _MAX_STORED_SCAN = 200
 
-_MAX_ROUNDS_TEXT = "Analysis request is being processed."
+# Analyses of a conversation the model is told about (it sees no history).
+MAX_REMEMBERED = 5
+_MAX_LOCATION_CHARS = 80
+
+# The reply when a cap is hit and the model, asked once more without tools, says nothing.
+_NO_ANSWER_TEXT = (
+    "I could not find this in the stored results. Please name the analysis (place, type or period) "
+    "and ask again."
+)
+_LAST_TURN_PROMPT = (
+    "NO MORE TOOL CALLS in this request. Answer the user now, in the user's language, from the tool "
+    "results above. If they hold no figure for the question, say so plainly and say what is missing; "
+    "never say that something is being processed unless a tool result says so."
+)
 
 # Tools that create a job. Only these are blocked after a needs-user rejection.
 JOB_TOOLS = frozenset({"launch_analysis", "rerun_with_different_algorithm"})
@@ -345,12 +358,17 @@ TOOL_SPECS: List[ToolSpec] = [
         name="run_catalog_query",
         description=(
             "Read-only. One of eight fixed, parameterized queries over stored analyses (no SQL is "
-            "written): list_recent_analyses (algorithm, location_pattern, status, limit_rows); "
-            "get_analysis_details, get_severity_class_areas, get_mapped_zones_summary (analysis_id); "
-            "get_index_area_above_threshold (analysis_id, threshold); get_index_area_in_range "
-            "(analysis_id, value_from, value_to); get_top_alert_zones (analysis_id, severity_label, "
-            "limit_rows); compare_analyses_in_area (analysis_id_a, analysis_id_b). Pass only the "
-            "arguments of the chosen query; omit analysis_id for the analysis of this conversation."
+            "written); the first choice for a question about an analysis of this conversation. "
+            "get_analysis_details (analysis_id): dates, coverage, scenes, resolution, mean, lowest and "
+            "highest index value. get_index_area_above_threshold (analysis_id, threshold) and "
+            "get_index_area_in_range (analysis_id, value_from, value_to): ndvi, ndwi, mndwi hectares and "
+            "share, how much green or water. get_severity_class_areas (analysis_id): flood and lisa "
+            "hectares and share of water or anomalies, per severity and quadrant, of the covered area and "
+            "of the vegetation. get_mapped_zones_summary (analysis_id): how many zones, per severity. "
+            "get_top_alert_zones (analysis_id, severity_label, limit_rows): the largest zones and where "
+            "they are; no severity_label means every severity. compare_analyses_in_area (analysis_id_a, "
+            "analysis_id_b). list_recent_analyses (algorithm, location_pattern, status, limit_rows). Pass "
+            "only the arguments of the chosen query; omit analysis_id for the current analysis."
         ),
         parameters={
             "type": "object",
@@ -366,7 +384,9 @@ TOOL_SPECS: List[ToolSpec] = [
                 "algorithm": {"type": "string", "enum": ["ndvi", "ndwi", "mndwi", "flood", "lisa"]},
                 "location_pattern": {"type": "string", "description": "Part of the stored place name."},
                 "status": {"type": "string", "enum": ["pending", "processing", "completed", "failed"]},
-                "limit_rows": {"type": "integer", "description": "1 to 100."},
+                "limit_rows": {"type": "integer", "description": (
+                    "How many rows the user asks for, 1 to 100: 1 for \"the largest\", 3 for \"the top three\"."
+                )},
             },
             "required": ["query"],
         },
@@ -456,14 +476,17 @@ CORE_RULES: Tuple[PromptRule, ...] = (
     )),
     PromptRule("route", (
         "Questions about analyses that already exist: about the analysis of this conversation or a "
-        "given analysis id, run_catalog_query when one of its queries fits; anything else (how many, "
-        "which ones, the latest of a kind, overlaps, status history) -> query_database with the "
-        "question. Never launch an analysis to answer them. \"Show\" or \"open\" a stored analysis "
+        "given analysis id, run_catalog_query when one of its queries fits; any other question about "
+        "stored analyses (how many, which ones, the latest of a kind, by place or date, overlaps, "
+        "status history) -> query_database, in one call, with the user's whole question, never looking "
+        "the analysis up first. Never launch an analysis to answer them. \"Show\" or \"open\" a stored analysis "
         "-> load_existing_analysis. \"Is it done?\" and why the map of an analysis of this "
         "conversation looks the way it does -> get_job_status."
     )),
     PromptRule("errors", (
         "If a tool returns an error, relay the exact error message to the user as a helpful suggestion. "
+        "Exception: a place not found because its name is misspelt. If you recognise it, repeat the call once "
+        "with the correct name and say which place you used. "
         "If the result has needs_user, only the user can resolve it: relay the limit and ask the user "
         "how to proceed. Do not retry with other values (a shorter window, another place, another "
         "analysis). If it lists candidate places, show every candidate with its kind and where it is, "
@@ -553,6 +576,76 @@ def today_line(now: datetime) -> str:
         f"TODAY: {as_utc(now).date()} (UTC). Use it to resolve 'today', 'yesterday', "
         "'this month' and dates given without a year."
     )
+
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE
+)
+_CATALOG_TOOL = "run_catalog_query"
+
+
+def _remember_analysis(
+    session: Any, *, job_id: str, algorithm: str, location: str, start_date: Any, end_date: Any
+) -> None:
+    """Put an analysis last (newest) in the conversation's list; a known one moves there."""
+    entry = {
+        "job_id": job_id,
+        "algorithm": algorithm,
+        "location": " ".join(str(location).split())[:_MAX_LOCATION_CHARS],
+        "start_date": str(start_date)[:10] if start_date else None,
+        "end_date": str(end_date)[:10] if end_date else None,
+    }
+    others = [a for a in session.get_context("analyses") or [] if a["job_id"] != job_id]
+    # A new list: the stored one is never changed in place.
+    session.set_context(analyses=[*others, entry][-MAX_REMEMBERED:])
+
+
+def _listed_analysis(analysis: Dict[str, Any]) -> str:
+    facts = [str(analysis.get("algorithm") or "").upper(), analysis.get("location") or ""]
+    if analysis.get("start_date") and analysis.get("end_date"):
+        facts.append(f"{analysis['start_date']} to {analysis['end_date']}")
+    described = ", ".join(f for f in facts if f)
+    return f"{analysis['job_id']}: {described}" if described else analysis["job_id"]
+
+
+def stored_line(analyses: Sequence[Dict[str, Any]], names_id: bool) -> str:
+    """
+    Appended after today_line: where a question about stored analyses goes in
+    this request. ``analyses``: those of the conversation, newest (the current
+    one) last.
+    """
+    if analyses:
+        listed = [f"{i}. {_listed_analysis(a)}" for i, a in enumerate(reversed(analyses), 1)]
+        listed[0] += ' (the current one: "this", "here")'
+        return (
+            "STORED ANALYSES: the analyses of this conversation, newest first:\n"
+            + "\n".join(listed)
+            + "\nQuestions about them: run_catalog_query first, with these ids (\"compare the two\": "
+            "compare_analyses_in_area); query_database only for what none of its queries returns. Questions about another one (the latest, my "
+            "last, another place, several analyses): query_database, in one call, with the user's whole "
+            "question; it does not see this conversation, so write the id, or the place and period, in "
+            "place of \"this one\"."
+        )
+    if not names_id:
+        return (
+            "STORED ANALYSES: this conversation has no analysis yet. Questions about stored analyses go "
+            "to query_database, in one call, with the user's whole question in the user's words: it finds "
+            "the analysis (the latest one, by place, by date) and computes the figure."
+        )
+    return (
+        "STORED ANALYSES: The message names an analysis id. Questions about it: run_catalog_query when "
+        "one of its queries fits. "
+        "Questions about another one (the latest, my last, another place, several analyses): "
+        "query_database, in one call, with the user's whole question."
+    )
+
+
+def _gave_analysis_id(inv: ToolInvocation) -> bool:
+    """Whether a tool result of this request holds the id of an analysis."""
+    result = inv.result or {}
+    if inv.name == "query_database":
+        return any(row.get("analysis_id") for row in result.get("rows") or [])
+    return inv.name in _MAP_TOOLS and "error" not in result and bool(result.get("job_id"))
 
 
 def _period_args(period: Period) -> Dict[str, Any]:
@@ -943,6 +1036,10 @@ class ToolExecutor:
                     last_algorithm=algo, last_job_id=str(job.id),
                     pending_place=None,
                 )
+                _remember_analysis(
+                    session, job_id=str(job.id), algorithm=algo, location=geo.name,
+                    start_date=period.start_date, end_date=period.end_date,
+                )
             except Exception:
                 logger.warning("Could not store session context", exc_info=True)
 
@@ -1147,9 +1244,16 @@ class ToolExecutor:
                 )
 
         result = self.data_agent.answer(question, area_hint=area_hint)
+        response = result.to_tool_response()
         if result.status == "ok":
             ctx.last_query = result
-        return result.to_tool_response()
+            if not result.rows and not result.truncated:
+                # For the chat model only: rewording the question would only spend its rounds.
+                response["note"] = (
+                    "No rows: no stored analysis matches the question. Asking again in other words gives "
+                    "the same result: tell the user."
+                )
+        return response
 
     # -- Stored analyses: the analytics catalog (mcp-toolbox/tools.yaml) --
 
@@ -1172,8 +1276,8 @@ class ToolExecutor:
             job_id = self._session_job(ctx)
             if not job_id:
                 return {"error": (
-                    "No analysis in this conversation: pass analysis_id, or find it first with "
-                    "the query list_recent_analyses."
+                    "No analysis in this conversation. Ask query_database with the user's whole "
+                    "question: it finds the analysis itself. Or pass analysis_id."
                 )}
             args["analysis_id"] = job_id
         try:
@@ -1255,9 +1359,14 @@ class ToolExecutor:
         bbox = [float(v) for v in job.bbox] if job.bbox else None
         if ctx.session_id:
             try:
-                self.sessions.get_or_create(ctx.session_id).set_context(
+                session = self.sessions.get_or_create(ctx.session_id)
+                session.set_context(
                     last_bbox=bbox, last_location=name, last_algorithm=job.algorithm,
                     last_job_id=str(job.id), pending_place=None,
+                )
+                _remember_analysis(
+                    session, job_id=str(job.id), algorithm=job.algorithm, location=name,
+                    start_date=job.start_date, end_date=job.end_date,
                 )
             except Exception:
                 logger.warning("Could not store session context", exc_info=True)
@@ -1450,12 +1559,47 @@ class Agent(ToolExecutor):
             f"loaded:\n{doc.body}"
         )
 
+    def _analysis_at_hand(self, ctx: _RequestContext) -> bool:
+        """
+        Whether the fixed queries have an analysis to run on. The model sees no
+        history, so the code knows it: without a data agent they are the only
+        way to the stored results and are always offered.
+        """
+        return bool(
+            self.data_agent is None
+            or self._session_job(ctx)
+            or _UUID_RE.search(ctx.message)
+            or any(_gave_analysis_id(inv) for inv in ctx.trace)
+        )
+
+    def _session_analyses(self, ctx: _RequestContext) -> List[Dict[str, Any]]:
+        """The analyses of the conversation, newest last."""
+        job_id = self._session_job(ctx)
+        if not job_id:
+            return []
+        remembered = self.sessions.get_or_create(ctx.session_id).get_context("analyses")
+        return remembered or [{"job_id": job_id}]
+
+    def _tools_for(self, ctx: _RequestContext) -> List[ToolSpec]:
+        if self._analysis_at_hand(ctx):
+            return self.tools
+        return [t for t in self.tools if t.name != _CATALOG_TOOL]
+
     def _system_prompt_for(self, ctx: _RequestContext) -> str:
-        """The static prompt first (cacheable), then the request's own parts: voice mode, today."""
+        """
+        The static prompt first (cacheable), then the request's own parts:
+        voice mode, today, where stored analyses are answered from.
+        """
         parts = [self.system_prompt.rstrip("\n")]
         if ctx.response_mode == "voice":
             parts.append(self._voice_block())
         parts.append(today_line(self._now(ctx)))
+        if self.data_agent is not None or self.catalog is not None:
+            analyses = self._session_analyses(ctx)
+            names_id = bool(_UUID_RE.search(ctx.message))
+            # Without a data agent there is no query_database to send anyone to.
+            if self.data_agent is not None or analyses or names_id:
+                parts.append(stored_line(analyses, names_id))
         return "\n\n".join(parts)
 
     def _run_tool_loop(self, model: str, message: str, ctx: _RequestContext) -> str:
@@ -1463,7 +1607,8 @@ class Agent(ToolExecutor):
         Ask the model, execute any tool calls, feed results back; repeat until
         the model answers with text or a cap is hit: ``max_tool_rounds`` model
         rounds in all, ``max_action_rounds`` of them with an action call (a
-        round that only reads skills does not count against that one).
+        round that only reads skills does not count against that one). At a cap
+        the model is asked once more, without tools, so the user gets an answer.
         """
         messages: List[Message] = [UserMessage(text=message)]
         system_prompt = self._system_prompt_for(ctx)
@@ -1473,7 +1618,7 @@ class Agent(ToolExecutor):
             turn = self.provider.generate(
                 model=model,
                 system_prompt=system_prompt,
-                tools=self.tools,
+                tools=self._tools_for(ctx),
                 messages=messages,
             )
             if turn is None:
@@ -1496,9 +1641,20 @@ class Agent(ToolExecutor):
         logger.warning("Exceeded max tool call rounds")
         if ctx.needs_user is not None and not ctx.created_jobs:
             # The model kept calling instead of answering; the limit it hit is
-            # the honest answer, not "being processed" (nothing is).
+            # the honest answer.
             return ctx.needs_user
-        return _MAX_ROUNDS_TEXT
+        return self._last_answer(model, system_prompt, messages, ctx)
+
+    def _last_answer(self, model: str, system_prompt: str, messages: List[Message], ctx: _RequestContext) -> str:
+        """One turn without tools. Any tool call in it is ignored."""
+        turn = self.provider.generate(
+            model=model, system_prompt=f"{system_prompt}\n\n{_LAST_TURN_PROMPT}", tools=[], messages=messages,
+        )
+        if turn is not None and turn.text and turn.text.strip():
+            return turn.text
+        if ctx.created_jobs and ctx.last_launch is not None:
+            return str(ctx.last_launch.get("message", ""))
+        return _NO_ANSWER_TEXT
 
     def _call_with_fallback(self, message: str, ctx: _RequestContext) -> tuple[str, str]:
         """Try each model in order, retrying on rate limits. Returns (text, model)."""

@@ -253,7 +253,8 @@ def test_data_agent_against_the_database(executor):
             "AND analysis_id = (SELECT analysis_id FROM agent.analyses WHERE algorithm = 'flood' "
             "AND status = 'completed' ORDER BY created_at DESC LIMIT 1) LIMIT 1"})]),
     ]
+    steps.append(steps[-1])  # sent again after the review note on the area of the mapped zones
     agent = DataAgent(ScriptedProvider(steps), models=["m"], executor=executor)
     res = agent.answer("How many hectares at alert severity in the latest completed flood analysis?")
     assert res.status == "ok" and res.rows == [[12.0]]
-    assert [a.stage for a in res.attempts] == ["gate", "database", ""]
+    assert [a.stage for a in res.attempts] == ["gate", "database", "review", ""]
